@@ -372,6 +372,7 @@ from .user_defined import (
     UserDefinedDequeVariable,
     UserDefinedDictVariable,
     UserDefinedExceptionClassVariable,
+    UserDefinedFrozenDictVariable,
     UserDefinedFrozensetVariable,
     UserDefinedListVariable,
     UserDefinedObjectVariable,
@@ -1232,14 +1233,17 @@ class VariableBuilder:
                 value_item, GetItemSource(pair_source, 1), tx=self.tx
             )
             items[key_var] = value_var
-        result = FrozenDictVariable(
-            items,
-            source=self.source,
-            reconstruction_unsafe=False,
-            key_guards=tuple(key_guards),
-            member_guards=tuple(member_guards),
-        )
-        return self.tx.output.side_effects.track_mutable(value, result)
+        options: dict[str, Any] = {
+            "source": self.source,
+            "reconstruction_unsafe": False,
+            "key_guards": tuple(key_guards),
+            "member_guards": tuple(member_guards),
+        }
+        if type(value) is FrozenDictVariable._cpython_type:
+            result = FrozenDictVariable(items, **options)
+            return self.tx.output.side_effects.track_mutable(value, result)
+        subclass = UserDefinedFrozenDictVariable(value, items=items, **options)
+        return self.tx.output.side_effects.track_object_existing(value, subclass)
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
         self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -2696,6 +2700,8 @@ class VariableBuilder:
             return self.wrap_user_defined(value)
 
     def wrap_user_defined(self, value: Any) -> VariableTracker:
+        if torch._has_frozendict and issubclass(type(value), torch._frozendict):
+            return self.wrap_frozendict(value)
         from .ctx_manager import GenericContextWrappingVariable
         from .user_defined import _CONSTANT_BASE_TYPES, is_generic_ctx_manager_cls
 

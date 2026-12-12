@@ -5526,6 +5526,36 @@
       ]
     }
   ],
+  "GB7682": [
+    {
+      "Gb_type": "Bound method qualified name with custom string conversion",
+      "Context": "formatting a bound builtin method",
+      "Explanation": "Guarding this string would invoke its __str__ callback again.",
+      "Hints": [
+        "Format the bound method outside the compiled region."
+      ]
+    }
+  ],
+  "GB8055": [
+    {
+      "Gb_type": "Missing property getter with unguardable metadata",
+      "Context": "property.__get__",
+      "Explanation": "Cannot guard the raw names used to format the AttributeError.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB4655": [
+    {
+      "Gb_type": "Bound method error requires receiver identity",
+      "Context": "name",
+      "Explanation": "The formatted error includes the address of the receiver.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0276": [
     {
       "Gb_type": "Failed to make weakref to User Object",

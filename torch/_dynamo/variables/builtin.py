@@ -45,6 +45,7 @@ from .. import graph_break_hints, polyfills, variables
 from ..exc import (
     ObservedAttributeError,
     ObservedUserStopIteration,
+    raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
     raise_value_error,
@@ -56,10 +57,13 @@ from ..exc import (
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
+    BuiltinMemberSource,
+    DictGetItemSource,
     GetItemSource,
     GlobalSource,
     is_constant_source,
     LocalSource,
+    MappingProxyMappingSource,
     Source,
     TypeDictSource,
     TypeMROSource,
@@ -77,6 +81,7 @@ from ..utils import (
     is_safe_constant,
     is_torch_class,
     istype,
+    iter_mro_static_dicts,
     lazily_unpack,
     no_keywords,
     numpy_operator_wrapper,
@@ -121,6 +126,7 @@ from .object_protocol import (
     generic_str,
     guarded_type_name,
     maybe_get_python_type,
+    mro_attr_source,
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
@@ -154,6 +160,7 @@ from .object_protocol import (
     ternary_iop,
     ternary_op,
     type_init,
+    type_is_immutable,
     vt_identity_compare,
 )
 from .sets import FrozensetVariable, SetVariable
@@ -617,6 +624,14 @@ class TypeVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
         fn = self.as_python_constant()
+        if (
+            isinstance(self, variables.UserDefinedClassVariable)
+            and torch._has_frozendict
+            and issubclass(fn, torch._frozendict)
+        ):
+            # An explicit type.__getattribute__ in a metaclass hook must
+            # bypass that hook, including when formatting descriptor errors.
+            return _frozen_class_attribute(tx, self, name)
         source = self.source and AttrSource(self.source, name)
         try:
             attr = getattr(fn, name)
@@ -2533,7 +2548,7 @@ class BuiltinVariable(TypeVariable):
         /,
     ) -> VariableTracker:
         storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
-        storage.dict_update(tx, [seed], {}, container_name="frozendict")
+        storage.dict_update(tx, [seed], {}, container_name="frozendict", is_copy=True)
         if (
             pyanydict_checkexact(iterable)
             or pyanyset_checkexact(iterable)
@@ -3384,6 +3399,10 @@ class DictBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if args and isinstance(args[0], variables.FrozenDictVariable):
+            result = ConstDictVariable({}, mutation_type=ValueMutationNew())
+            result.dict_update(tx, args, kwargs)
+            return result
         return DictBuiltinVariable.call_custom_dict(tx, dict, *args, **kwargs)
 
     def fromkeys(
@@ -3495,6 +3514,88 @@ class DictBuiltinVariable(TypeVariable):
         )
 
 
+def _frozen_class_attribute(
+    tx: "InstructionTranslatorBase",
+    owner: variables.UserDefinedClassVariable,
+    name: str,
+) -> VariableTracker:
+    cls = owner.value
+    meta = type(cls)
+    meta_source = owner.source and TypeSource(owner.source)
+    attr, source = owner.lookup_metaclass_attr_with_source(tx, name)
+    if source:
+        install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+        if not type_is_immutable(type(attr)):
+            for slot in ("__get__", "__set__", "__delete__"):
+                entry = mro_attr_source(tx, type(attr), TypeSource(source), slot)
+                if entry:
+                    install_guard(entry.make_guard(GuardBuilder.ID_MATCH))
+
+    # A data descriptor wins. Otherwise consult the actual class dictionaries
+    # before binding a descriptor found on the metaclass.
+    receiver: VariableTracker = owner
+    cls_vt = VariableTracker.build(tx, meta, meta_source)
+    if not is_data_descriptor(attr):
+        pending = owner.pending_class_attribute(tx, name)
+        if pending is not None:
+            return pending
+        for index, (_, namespace) in enumerate(iter_mro_static_dicts(cls)):
+            raw = None
+            if owner.source:
+                base = GetItemSource(
+                    BuiltinMemberSource(owner.source, type, "__mro__"), index
+                )
+                raw = MappingProxyMappingSource(
+                    BuiltinMemberSource(base, type, "__dict__")
+                )
+                if name not in namespace:
+                    install_guard(
+                        raw.make_guard(
+                            functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
+                        )
+                    )
+            if name in namespace:
+                attr = namespace[name]
+                source = raw and DictGetItemSource(raw, name)
+                receiver = ConstantVariable.create(None)
+                cls_vt = owner
+                break
+
+    if attr is NO_SUCH_SUBOBJ:
+        raise_attribute_error(
+            tx, f"type object '{cls.__name__}' has no attribute '{name}'"
+        )
+    if attr is type.__dict__.get(name) and isinstance(attr, types.GetSetDescriptorType):
+        if tx.output.side_effects.has_pending_mutation_of_attr(owner, name):
+            return tx.output.side_effects.load_attr(owner, name)
+        raw_field = owner.source and BuiltinMemberSource(owner.source, type, name)
+        return VariableTracker.build(tx, attr.__get__(cls), raw_field)
+
+    getter = mro_lookup(type(attr), "__get__")
+    if isinstance(attr, property) and getter is property.__get__:
+        prop = variables.PropertyVariable.create(attr, source)
+        return prop.tp_descr_get_impl(
+            tx, None if receiver.is_constant_none() else receiver, cls_vt
+        )
+    if isinstance(getter, types.FunctionType):
+        get_source = source and mro_attr_source(
+            tx, type(attr), TypeSource(source), "__get__"
+        )
+        descriptor = VariableTracker.build(tx, attr, source)
+        return VariableTracker.build(tx, getter, get_source).call_function(
+            tx, [descriptor, receiver, cls_vt], {}
+        )
+    result = _resolve_descriptor_get(
+        tx,
+        attr,
+        None if receiver.is_constant_none() else receiver,
+        cls_vt,
+        source,
+        name,
+    )
+    return result or VariableTracker.build(tx, attr, source)
+
+
 class FrozenDictBuiltinVariable(TypeVariable):
     if torch._has_frozendict:
         _fn = torch._frozendict
@@ -3512,6 +3613,40 @@ class FrozenDictBuiltinVariable(TypeVariable):
         storage.dict_update(tx, args, kwargs, container_name="frozendict")
         return variables.FrozenDictVariable.create(storage)
 
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if not args:
+            raise_type_error(tx, "frozendict.__new__(): not enough arguments")
+        if not args[0].is_python_constant() or not isinstance(
+            cls := args[0].as_python_constant(), type
+        ):
+            source = args[0].source
+            name = guarded_type_name(
+                tx, args[0].python_type(), source and TypeSource(source)
+            )
+            raise_type_error(
+                tx,
+                f"frozendict.__new__(X): X is not a type object ({name})",
+            )
+        if not issubclass(cls, self._fn):
+            name = guarded_type_name(tx, cls, args[0].source)
+            raise_type_error(
+                tx,
+                f"frozendict.__new__({name}): {name} is not a subtype of frozendict",
+            )
+        result = self.call_function(tx, args[1:], kwargs)
+        if not isinstance(result, variables.FrozenDictVariable):
+            raise AssertionError(f"Expected FrozenDictVariable, got {type(result)}")
+        if cls is self._fn:
+            return variables.FrozenDictVariable.create(result)
+        return tx.output.side_effects.track_new_user_defined_object(
+            self, args[0], [result], tx=tx
+        )
+
     def call_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -3525,35 +3660,8 @@ class FrozenDictBuiltinVariable(TypeVariable):
             # Bypass builtin classification for typing semantics.  # noqa: RVT001
             return variables.TypingVariable(self._fn).mp_subscript_impl(tx, args[0])
         if name == "__new__":
-            if not args:
-                raise_type_error(tx, "frozendict.__new__(): not enough arguments")
-            if not args[0].is_python_constant() or not isinstance(
-                cls := args[0].as_python_constant(), type
-            ):
-                source = args[0].source
-                name = guarded_type_name(
-                    tx, args[0].python_type(), source and TypeSource(source)
-                )
-                raise_type_error(
-                    tx,
-                    f"frozendict.__new__(X): X is not a type object ({name})",
-                )
-            if not issubclass(cls, self._fn):
-                name = guarded_type_name(tx, cls, args[0].source)
-                raise_type_error(
-                    tx,
-                    f"frozendict.__new__({name}): {name} "
-                    "is not a subtype of frozendict",
-                )
-            if cls is not self._fn:
-                unimplemented(
-                    gb_type="frozendict subclass allocation",
-                    context="frozendict.__new__",
-                    explanation="Dynamo does not yet support allocating frozendict subclasses.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-            result = self.call_function(tx, args[1:], kwargs)
-            return variables.FrozenDictVariable.create(result)
+            return self.tp_new_impl(tx, args, kwargs)
+
         if name == "fromkeys":
             return self.fromkeys(tx, args, kwargs)
         if callable(method := self._fn.__dict__.get(name)):
@@ -3573,13 +3681,9 @@ class FrozenDictBuiltinVariable(TypeVariable):
                     else f"for 'frozendict' objects doesn't apply to a '{receiver_type}' object"
                 )
                 raise_type_error(tx, f"descriptor '{name}' {detail}")
-            if not isinstance(args[0], variables.FrozenDictVariable):
-                unimplemented(
-                    gb_type="frozendict subclass methods",
-                    context=str(type(args[0])),
-                    explanation="Dynamo cannot access this dictionary's stored keys and values.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
+            if isinstance(args[0], UserDefinedObjectVariable):
+                return args[0].call_base_method(tx, name, args[1:], kwargs)
+
             return args[0].call_method(tx, name, args[1:], kwargs)
         return super().call_method(tx, name, args, kwargs)
 
@@ -3588,12 +3692,14 @@ class FrozenDictBuiltinVariable(TypeVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        cls: VariableTracker | None = None,
     ) -> VariableTracker:
         no_keywords(tx, "frozendict.fromkeys", kwargs)
         check_positional(tx, "fromkeys", len(args), 1, 2)
         return tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.frozendict_fromkeys),
-            [self, *args],
+            [self if cls is None else cls, *args],
             kwargs,
         )
 

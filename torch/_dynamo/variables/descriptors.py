@@ -22,16 +22,26 @@ from torch._guards import Source
 from .. import graph_break_hints, variables
 from ..bytecode_transformation import create_call_function
 from ..exc import (
+    handle_observed_exception,
+    ObservedAttributeError,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, is_constant_source, TypeMROSource, TypeSource
+from ..source import (
+    AttrSource,
+    BuiltinMemberSource,
+    is_constant_source,
+    TypeMROSource,
+    TypeSource,
+)
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
     _compute_slotdefs,
+    _flags_from_ml_flags,
+    _method_arity_error,
     AsPythonConstantNotImplementedError,
     GetSet,
     getset_build,
@@ -49,7 +59,12 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .functions import BaseUserFunctionVariable, UserMethodVariable
-from .object_protocol import mro_lookup, python_constant_repr_impl, wrapper_check
+from .object_protocol import (
+    mro_lookup,
+    portable_hash_capture,
+    python_constant_repr_impl,
+    wrapper_check,
+)
 from .user_defined import setattr_hackcheck, UserDefinedObjectVariable
 
 
@@ -134,7 +149,10 @@ def _vt_cls_modeling(vt: VariableTracker, py_type: type) -> type | None:
             continue
         # A SymNodeVariable also models int/float/bool, but other classes'
         # impls fold constants and cannot run on a symbolic value.
-        if isinstance(vt, variables.SymNodeVariable) and not isinstance(vt, subclass):
+        if (
+            isinstance(vt, variables.SymNodeVariable)
+            or issubclass(subclass, variables.FrozenDictVariable)
+        ) and not isinstance(vt, subclass):
             continue
         return subclass
     # An exact py_type instance has no Python overrides, so its own VT's slots
@@ -488,6 +506,15 @@ class MethodDescriptorVariable(DescriptorVariable):
         _check_descriptor_obj_type(tx, self.descriptor, obj)
         obj = obj.realize()
 
+        if (
+            isinstance(obj, variables.UserDefinedFrozenDictVariable)
+            and objclass is variables.FrozenDictVariable._cpython_type
+        ):
+            if error := _method_arity_error(
+                _flags_from_ml_flags(objclass, name), rest, kwargs
+            ):
+                raise_type_error(tx, f"{self.descriptor.__qualname__}() {error}")
+            return obj.call_base_method(tx, name, rest, kwargs)
         if vt_cls := _vt_cls_modeling(obj, objclass):
             if meth := vt_cls._lookup_tp_table(name, "tp_methods"):
                 result = meth(obj, tx, name, rest, kwargs)
@@ -581,7 +608,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         #
         #    Otherwise return type(m.__self__).__qualname__ + '.' + m.__name__
         #    (e.g. [].append.__qualname__ == 'list.append')
-        from .object_protocol import generic_getattr
+        from .object_protocol import generic_getattr, generic_str
 
         name = self.descriptor.__name__
         obj = self.obj
@@ -599,8 +626,62 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
                 owner_source = obj.source and TypeSource(obj.source)
             owner = VariableTracker.build(tx, obj_type, owner_source)
         # PyObject_GetAttr, so a __qualname__ assigned earlier in the frame is seen.
-        owner_qualname = generic_getattr(tx, owner.realize(), "__qualname__")
-        return ConstantVariable.create(f"{owner_qualname.as_python_constant()}.{name}")
+        owner = owner.realize()
+        if not isinstance(obj, variables.UserDefinedFrozenDictVariable):
+            qualname = generic_getattr(tx, owner, "__qualname__")
+            return ConstantVariable.create(f"{qualname.as_python_constant()}.{name}")
+        metacls = owner.python_type()
+        getter, source = owner.lookup_metaclass_attr_with_source(tx, "__getattribute__")
+        if metacls is not type and (
+            isinstance(getter, types.FunctionType) or getter is type.__getattribute__
+        ):
+            meta_source = owner.source and TypeSource(owner.source)
+            attr_name = ConstantVariable.create("__qualname__")
+            try:
+                if getter is type.__getattribute__:
+                    if source is not None:
+                        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+                    owner_qualname = variables.TypeVariable.tp_getattro_impl(
+                        owner, tx, "__qualname__"
+                    )
+                else:
+                    fn = VariableTracker.build(tx, getter, source)
+                    owner_qualname = fn.call_function(tx, [owner, attr_name], {})
+            except ObservedAttributeError:
+                fallback, fallback_source = owner.lookup_metaclass_attr_with_source(
+                    tx, "__getattr__"
+                )
+                if fallback is NO_SUCH_SUBOBJ:
+                    raise
+                handle_observed_exception(tx)
+                fn = VariableTracker.build(tx, fallback, fallback_source)
+                if mro_lookup(type(fallback), "__get__") is not NO_SUCH_SUBOBJ:
+                    fn = fn.tp_descr_get_impl(
+                        tx, owner, VariableTracker.build(tx, metacls, meta_source)
+                    )
+                owner_qualname = fn.call_function(tx, [attr_name], {})
+        else:
+            owner_qualname = generic_getattr(tx, owner, "__qualname__")
+        name_type = owner_qualname.python_type()
+        if not issubclass(name_type, str):
+            raise_type_error(
+                tx, "<method>.__class__.__qualname__ is not a unicode object"
+            )
+        if (
+            owner_qualname.source
+            and mro_lookup(name_type, "__str__") is not str.__str__
+        ):
+            # A sourced str subclass is value-guarded via str(value). That guard
+            # would run the callback again during compilation and on cache hits.
+            unimplemented(
+                gb_type="Bound method qualified name with custom string conversion",
+                context="formatting a bound builtin method",
+                explanation="Guarding this string would invoke its __str__ callback again.",
+                hints=["Format the bound method outside the compiled region."],
+                skip_frame=True,
+            )
+        text = generic_str(tx, owner_qualname).guard_as_python_constant()
+        return ConstantVariable.create(f"{str.__str__(text)}.{name}")
 
     tp_getset = {
         "__doc__": GetSet(
@@ -776,6 +857,30 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             # graph, so a tensor subclass override never runs.
             fn = VariableTracker.build(tx, descriptor)
             return fn.call_function(tx, [obj, *args], kwargs)
+        if (
+            isinstance(obj, variables.UserDefinedFrozenDictVariable)
+            and descriptor.__objclass__ is variables.FrozenDictVariable._cpython_type
+        ):
+            if error := _method_arity_error(
+                _flags_from_ml_flags(descriptor.__objclass__, name), args, kwargs
+            ):
+                try:
+                    method_name = f"{self._qualname(tx).as_python_constant()}()"
+                except ObservedAttributeError:
+                    # PyObject_FunctionStr falls back to repr(bound_method).
+                    handle_observed_exception(tx)
+                    if obj.source is None or portable_hash_capture(tx):
+                        unimplemented(
+                            gb_type="Bound method error requires receiver identity",
+                            context=name,
+                            explanation="The formatted error includes the address of the receiver.",
+                            hints=[*graph_break_hints.SUPPORTABLE],
+                        )
+                    install_guard(obj.source.make_guard(GuardBuilder.ID_MATCH))
+                    receiver = tx.output.resolve_source_value(obj.source)
+                    cls_name = obj.frozen_type_name(tx)
+                    method_name = f"<built-in method {name} of {cls_name} object at {id(receiver):#x}>"
+                raise_type_error(tx, f"{method_name} {error}")
         if mro_lookup(obj.python_type(), name) is descriptor:
             # Nothing overrides it, so name lookup reaches the same C method.
             return obj.call_method(tx, name, args, kwargs)
@@ -1539,7 +1644,9 @@ class PropertyVariable(VariableTracker):
         return PropertyVariable(descriptor, source=source)
 
     def __repr__(self) -> str:
-        fget_name = getattr(self.descriptor.fget, "__name__", "?")
+        fget_name = getattr(
+            property.__dict__["fget"].__get__(self.descriptor), "__name__", "?"
+        )
         return f"PropertyVariable({fget_name})"
 
     def python_type(self) -> type:
@@ -1593,10 +1700,62 @@ class PropertyVariable(VariableTracker):
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1660-L1693
         if obj is None:
             return self
-        fget_source = AttrSource(self.source, "fget") if self.source else None
+        fget_source = None
+        if self.source:
+            fget_source = (
+                AttrSource(self.source, "fget")
+                if type(self.descriptor) is property
+                else BuiltinMemberSource(self.source, property, "fget")
+            )
         fget_vt = VariableTracker.build(
-            tx, self.descriptor.fget, source=fget_source, realize=True
+            tx,
+            property.__dict__["fget"].__get__(self.descriptor),
+            source=fget_source,
+            realize=True,
         )
+        if fget_vt.is_constant_none():
+            # property_descr_get formats the two stored names with %R. A write
+            # already traced in this frame takes precedence over the original field.
+            names = []
+            effects = tx.output.side_effects
+            for holder, field_owner, field, base in (
+                (self.descriptor, property, "__name__", self.source),
+                (
+                    obj.python_type(),
+                    type,
+                    "__qualname__",
+                    obj.source and TypeSource(obj.source),
+                ),
+            ):
+                name = None
+                if holder in effects and effects.has_pending_mutation_of_attr(
+                    tracked := effects[holder], field
+                ):
+                    value = effects.load_attr(tracked, field)
+                    if value.is_python_constant():
+                        name = value.guard_as_python_constant()
+                elif base and (member := field_owner.__dict__.get(field)) is not None:
+                    try:
+                        name = member.__get__(holder)
+                    except AttributeError:
+                        pass
+                    if type(name) is str:
+                        install_guard(
+                            BuiltinMemberSource(base, field_owner, field).make_guard(
+                                GuardBuilder.EQUALS_MATCH
+                            )
+                        )
+                if type(name) is not str:
+                    unimplemented(
+                        gb_type="Missing property getter with unguardable metadata",
+                        context="property.__get__",
+                        explanation="Cannot guard the raw names used to format the AttributeError.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+                names.append(name)
+            raise_attribute_error(
+                tx, f"property {names[0]!r} of {names[1]!r} object has no getter"
+            )
         return fget_vt.call_function(tx, [obj], {})
 
 

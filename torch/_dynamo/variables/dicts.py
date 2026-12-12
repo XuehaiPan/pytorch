@@ -99,6 +99,7 @@ from .object_protocol import (
     generic_richcompare_bool,
     generic_setitem,
     generic_str,
+    guarded_type_name,
     mro_attr_source,
     mro_lookup,
     pyanydict_check,
@@ -198,6 +199,35 @@ def _is_set_or_dictview(obj: VariableTracker) -> bool:
     except NotImplementedError:
         return False
     return issubclass(t, (set, frozenset, dict_keys, dict_items))
+
+
+def _uses_dict_storage(
+    tx: "InstructionTranslatorBase", mapping: "ConstDictVariable | FrozenDictVariable"
+) -> bool:
+    # CPython merges stored entries only when the iterator slot is dict_iter.
+    if not isinstance(mapping, variables.UserDefinedObjectVariable):
+        return not isinstance(mapping, OrderedDictVariable)
+    iterator = (
+        torch._frozendict.__iter__
+        if isinstance(mapping, FrozenDictVariable)
+        else dict.__iter__
+    )
+    effects = tx.output.side_effects
+    if effects.store_attr_mutations:
+        cls = VariableTracker.build(
+            tx, mapping.python_type(), mapping.cls_source, realize=True
+        )
+        if isinstance(cls, variables.UserDefinedClassVariable):
+            owner = cls.pending_setattr_owner(tx, "__iter__")
+            if owner is not None:
+                return cls.pending_mro_value(tx, owner, "__iter__") is iterator
+    if mapping.cls_source and not is_constant_source(mapping.cls_source):
+        slot = mro_attr_source(
+            tx, mapping.python_type(), mapping.cls_source, "__iter__"
+        )
+        if slot:
+            install_guard(slot.make_guard(GuardBuilder.ID_MATCH))
+    return mro_lookup(mapping.python_type(), "__iter__") is iterator
 
 
 class ConstDictVariable(VariableTracker):  # noqa: RVT001
@@ -915,35 +945,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # "cloning" case ConstDictVariable.__init__ documents/supports.
         return type(self)(items, mutation_type=ValueMutationNew())
 
-    def uses_dict_storage(self, tx: "InstructionTranslatorBase") -> bool:
-        # CPython merges stored entries only when the iterator slot is dict_iter.
-        if not isinstance(self, variables.UserDefinedDictVariable):
-            return not isinstance(self, OrderedDictVariable)
-        effects = tx.output.side_effects
-        if effects.store_attr_mutations:
-            cls = VariableTracker.build(
-                tx, self.python_type(), self.cls_source, realize=True
-            )
-            if isinstance(cls, variables.UserDefinedClassVariable):
-                owner = cls.pending_setattr_owner(tx, "__iter__")
-                if owner is not None:
-                    value = cls.pending_mro_value(tx, owner, "__iter__")
-                    return value is dict.__iter__
-        if self.cls_source and not is_constant_source(self.cls_source):
-            slot = mro_attr_source(tx, self.python_type(), self.cls_source, "__iter__")
-            if slot:
-                install_guard(slot.make_guard(GuardBuilder.ID_MATCH))
-        return mro_lookup(self.python_type(), "__iter__") is dict.__iter__
-
     def dict_copy(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if (
-            self.python_type() is not collections.OrderedDict
-            and not self.uses_dict_storage(tx)
+        if self.python_type() is not collections.OrderedDict and not _uses_dict_storage(
+            tx, self
         ):
             result = ConstDictVariable({}, mutation_type=ValueMutationNew())
             if self.items:
@@ -1167,12 +1176,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                     has_keys = False
             if isinstance(other, NNModuleHooksDictVariable):
                 other.guard_frozen_operand(tx)
-            if isinstance(other, FrozenDictVariable) and has_keys:
+            if (
+                isinstance(other, FrozenDictVariable)
+                and has_keys
+                and _uses_dict_storage(tx, other)
+            ):
                 self.items.update(other.items)
             elif (
                 has_keys
                 and isinstance(other, ConstDictVariable)
-                and other.uses_dict_storage(tx)
+                and _uses_dict_storage(tx, other)
             ):
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
@@ -2282,6 +2295,10 @@ class FrozenDictVariable(VariableTracker):
         hashed = self._lookup_key(tx, key)
         value = self.items.get(hashed)
         if value is None:
+            if isinstance(self, variables.UserDefinedObjectVariable):
+                result = self._maybe_call_special(tx, "__missing__", [key])
+                if result is not None:
+                    return result
             raise_observed_exception(KeyError, tx, args=[key])
         return value
 
@@ -2332,17 +2349,25 @@ class FrozenDictVariable(VariableTracker):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # CPython's `frozendict_repr` wraps `anydict_repr_impl`, including cycles.
-        name = self.python_type_name()
-        if not self.items:
-            return VariableTracker.build(tx, f"{name}()")
-        with repr_guard(self) as recursive:
-            if recursive:
-                return VariableTracker.build(tx, f"{name}({{...}})")
-            items = [
-                ": ".join((tracked_repr(tx, key.vt), tracked_repr(tx, value)))
-                for key, value in self.items.items()
-            ]
-        return VariableTracker.build(tx, name + "({" + ", ".join(items) + "})")
+        content = ""
+        if self.items:
+            with repr_guard(self) as recursive:
+                if recursive:
+                    content = "{...}"
+                else:
+                    items = [
+                        ": ".join((tracked_repr(tx, key.vt), tracked_repr(tx, value)))
+                        for key, value in self.items.items()
+                    ]
+                    content = "{" + ", ".join(items) + "}"
+
+        # CPython reads the raw type name after formatting the children.
+        return VariableTracker.build(tx, f"{self.frozen_type_name(tx)}({content})")
+
+    def frozen_type_name(self, tx: "InstructionTranslatorBase") -> str:
+        if isinstance(self, variables.UserDefinedObjectVariable):
+            return guarded_type_name(tx, self.python_type(), self.cls_source)
+        return "frozendict"
 
     def tp_richcompare_impl(
         self: "ConstDictVariable | FrozenDictVariable",
@@ -2400,7 +2425,14 @@ class FrozenDictVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return self
+        if pyfrozendict_checkexact(self):
+            return self
+        storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
+        if self.items:
+            storage.dict_update(
+                tx, [self], {}, container_name="frozendict", is_copy=True
+            )
+        return FrozenDictVariable.create(storage)
 
     def frozen_fromkeys(
         self,
@@ -2408,11 +2440,18 @@ class FrozenDictVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, torch._frozendict).call_method(
-            tx, "fromkeys", args, kwargs
+        cls = None
+        if isinstance(self, variables.UserDefinedObjectVariable):
+            cls = VariableTracker.build(tx, self.python_type(), self.cls_source)
+        builtin = cast(
+            variables.FrozenDictBuiltinVariable,
+            VariableTracker.build(tx, torch._frozendict),
         )
+        return builtin.fromkeys(tx, args, kwargs, cls=cls)
 
     tp_methods = {
+        "__contains__": Method.from_slot(sq_contains_impl),
+        "__getitem__": Method.from_slot(mp_subscript_impl),
         "copy": Method(frozen_copy),
         "fromkeys": Method(frozen_fromkeys),
         "get": Method(ConstDictVariable.dict_get),
@@ -2761,9 +2800,15 @@ class BaseDictViewVariable(VariableTracker):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         if self.kv is None:
             raise AssertionError("kv must not be None for reconstruct")
-        codegen(self.dv_dict)
-        codegen.load_method(self.kv)
-        codegen.call_method(0)
+        if isinstance(self.dv_dict, variables.UserDefinedFrozenDictVariable):
+            codegen.load_import_from("builtins", "frozendict")
+            codegen.load_method(self.kv)
+            codegen(self.dv_dict)
+            codegen.call_method(1)
+        else:
+            codegen(self.dv_dict)
+            codegen.load_method(self.kv)
+            codegen.call_method(0)
 
     # dictview_mapping getset returns a read-only mappingproxy of the underlying
     # dict. https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5032-L5040

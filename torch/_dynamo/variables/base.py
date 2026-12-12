@@ -352,15 +352,20 @@ def _check_method_arity(
     # Centralized arity check for a tp_methods handler, driven by MethodFlags,
     # raising the same TypeErrors CPython raises for builtin methods. Shared by
     # Method and callers that run the handler directly (e.g. tensor.py).
+    if error := _method_arity_error(flags, args, kwargs):
+        raise_type_error(tx, f"{vt.python_type_name()}.{name}() {error}")
+
+
+def _method_arity_error(flags: MethodFlags, args: Any, kwargs: Any) -> str | None:
     n = len(args)
-    qualname = f"{vt.python_type_name()}.{name}"
     if kwargs and not (flags & MethodFlags.KEYWORDS):
-        raise_type_error(tx, f"{qualname}() takes no keyword arguments")
+        return "takes no keyword arguments"
     if flags & (MethodFlags.NOARGS | MethodFlags.O):
         if flags & MethodFlags.NOARGS and args:
-            raise_type_error(tx, f"{qualname}() takes no arguments ({n} given)")
+            return f"takes no arguments ({n} given)"
         if flags & MethodFlags.O and n != 1:
-            raise_type_error(tx, f"{qualname}() takes exactly one argument ({n} given)")
+            return f"takes exactly one argument ({n} given)"
+    return None
 
 
 # CPython PyMethodDef.ml_flags bits (Include/methodobject.h); MethodFlags above
