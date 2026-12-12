@@ -734,6 +734,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         ):
             # A hook ID can arrive via list(hooks.items()) or an intervening iterator.
             install_guard(key.source.make_guard(GuardBuilder.CONSTANT_MATCH))
+        if (
+            container_name == "frozendict"
+            and key.source
+            and not is_constant_source(key.source)
+            and (value := FrozenDictVariable._nested_tuple_key(key)) is not None
+        ):
+            # Guard the whole immutable key. A replacement subtree can introduce
+            # callbacks even when its elements compare equal to the original.
+            install_guard(key.make_guard(GuardBuilder.ID_MATCH))
+            return HashableTracker.from_stored_hash(key, hash(value))
         _guard_nan_key(key, site_orig=site_orig)
         try:
             return HashableTracker(key)
@@ -1842,9 +1852,11 @@ class FrozenDictVariable(VariableTracker):
         reconstruction_unsafe: bool | None = None,
         key_guards: tuple[Guard, ...] = (),
         member_guards: tuple[Guard, ...] = (),
+        cached_hash: tuple[int, bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.cached_hash = cached_hash
         self.key_guards = key_guards
         self.member_guards = member_guards
         self.raw_storage = (
@@ -1902,11 +1914,31 @@ class FrozenDictVariable(VariableTracker):
         return False
 
     @staticmethod
-    def _has_user_hash(value: Any) -> bool:
+    def _nested_tuple_key(key: VariableTracker) -> tuple[Any, ...] | None:
+        # A shared tuple can have exponentially many paths to its leaves. Keep
+        # it lazy when hashing and reconstruction cannot invoke user code.
+        if (
+            isinstance(key, variables.LazyVariableTracker)
+            and not key.is_realized()
+            and type(value := key.original_value()) is tuple
+            and any(type(item) is tuple for item in value)
+            and ConstantVariable.is_literal(value)
+            and not FrozenDictVariable._has_unsafe_hash(value)
+        ):
+            return value
+        return None
+
+    @staticmethod
+    def _has_user_hash(value: Any, *, check_history: bool = False) -> bool:
         found = False
 
         def visit(item: VariableTracker) -> None:
             nonlocal found
+            if (
+                not check_history
+                and FrozenDictVariable._nested_tuple_key(item) is not None
+            ):
+                return
             item = item.realize()
             if isinstance(
                 item,
@@ -1918,6 +1950,17 @@ class FrozenDictVariable(VariableTracker):
                 found |= not FrozenDictVariable._has_intrinsic_hash(item.python_type())
             elif isinstance(item, ConstantVariable):
                 found |= FrozenDictVariable._has_unsafe_hash(item.value)
+                if check_history:
+                    _guard_nan_key(item)
+            elif check_history and isinstance(item, variables.PythonModuleVariable):
+                found = True
+            elif check_history and isinstance(item, variables.TensorVariable):
+                # Parameters inherit Tensor's identity hash. Only an override
+                # can replay user code when rebuilding the tuple.
+                found |= (
+                    mro_lookup(item.python_type(), "__hash__")
+                    is not torch.Tensor.__hash__
+                )
 
         VariableTracker.visit(visit, value)
         return found
@@ -2138,6 +2181,8 @@ class FrozenDictVariable(VariableTracker):
             )
             args = tuple(convert(item, memo) for item in items or var.items)
         elif isinstance(var, (variables.ListVariable, variables.TupleVariable)):
+            if isinstance(var, variables.TupleVariable):
+                var.check_hash_cache()
             items = [convert(item, memo) for item in var.items]
             if isinstance(var, variables.NamedTupleVariable):
                 cls = tx.output.register_static_attr_and_return_proxy(
@@ -2380,7 +2425,80 @@ class FrozenDictVariable(VariableTracker):
         "__reversed__": Method(frozen_reversed),
     }
 
-    tp_hash_impl = frozen_deferred_operator
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        from .functions import SkipFunctionVariable
+        from .hashable import RawHash
+        from .object_protocol import generic_hash_impl
+
+        if self.cached_hash is not None:
+            return self.cached_hash
+
+        keys_to_check = [key.vt for key in self.items]
+        has_user_hash = self._has_user_hash(
+            (keys_to_check, list(self.items.values())), check_history=True
+        )
+        if self.source and has_user_hash:
+            unimplemented(
+                gb_type="Preexisting frozendict with user-defined hashes",
+                context=self.python_type_name(),
+                explanation="The builtin may have cached a hash before user-defined keys or values changed. Dynamo cannot inspect that cache.",
+                hints=["Construct the frozendict inside the compiled function."],
+            )
+        # CPython mixes saved key hashes with current value hashes, then caches
+        # the successful result. Preserve collisions instead of building a set.
+        mask = (1 << sys.hash_info.width) - 1
+        acc = 0
+        is_fake = False
+
+        seen: set[VariableTracker] = set()
+
+        def guard_identity_hash(item: VariableTracker) -> None:
+            nonlocal is_fake
+            item = item.realize()
+            if item in seen:
+                return
+            seen.add(item)
+            hash_fn = mro_lookup(item.python_type(), "__hash__")
+            # Follow hash inputs only, not a method receiver's unrelated contents.
+            if hash_fn is tuple.__hash__ and isinstance(item, variables.TupleVariable):
+                for child in item.items:
+                    guard_identity_hash(child)
+            elif hash_fn is frozenset.__hash__ and isinstance(
+                item, variables.FrozensetVariable
+            ):
+                for child in item.items:
+                    guard_identity_hash(child.vt)
+            elif (
+                isinstance(item, FrozenDictVariable)
+                and hash_fn is torch._frozendict.__hash__
+            ):
+                for key, value in item.items.items():
+                    guard_identity_hash(key.vt)
+                    guard_identity_hash(value)
+            elif (
+                isinstance(item, SkipFunctionVariable)
+                and type(item.value) is types.BuiltinFunctionType
+            ):
+                # Preserve normal escape restrictions without rehashing user keys.
+                is_fake = True
+
+        for item in (*keys_to_check, *self.items.values()):
+            guard_identity_hash(item)
+        for key, value in self.items.items():
+            value_hash, fake = generic_hash_impl(tx, value)
+            pair_hash = hash((RawHash(key._hash), RawHash(value_hash))) & mask
+            acc ^= ((pair_hash ^ 89869747) ^ (pair_hash << 16)) * 3644798167 & mask
+            is_fake |= key._hash_is_identity or fake
+        acc ^= (len(self.items) + 1) * 1927868237 & mask
+        acc ^= (acc >> 11) ^ (acc >> 25)
+        acc = (acc * 69069 + 907133923) & mask
+        if acc == mask:
+            acc = 590923713
+        if acc > sys.maxsize:
+            acc -= mask + 1
+        self.cached_hash = (acc, is_fake)
+        self.reconstruction_unsafe |= has_user_hash
+        return self.cached_hash
 
     def nb_or_impl(
         self,

@@ -33,6 +33,7 @@ from torch._C._dynamo import (
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch._guards import CompileContext
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -55,6 +56,7 @@ from ..source import (
     GetItemSource,
     GlobalSource,
     is_constant_source,
+    is_from_local_source,
     is_from_skip_guard_source,
     Source,
     TypeDictSource,
@@ -2324,6 +2326,102 @@ def generic_hash_impl(
     return obj.tp_hash_impl(tx)
 
 
+def portable_hash_capture(tx: "InstructionTranslatorBase") -> bool:
+    context = CompileContext.try_get()
+    return torch._has_frozendict and (
+        tx.output.package is not None
+        or tx.export
+        or bool(context and context.is_aot_capture)
+    )
+
+
+class HashInputs(typing.NamedTuple):
+    has_frozendict: bool
+    process_local: bool
+
+
+def check_portable_hash(
+    tx: "InstructionTranslatorBase", obj: VariableTracker
+) -> HashInputs | None:
+    """Check a Python-visible hash before embedding it in a portable artifact."""
+    if not portable_hash_capture(tx) or not isinstance(
+        obj,
+        (
+            variables.FrozenDictVariable,
+            variables.FrozensetVariable,
+            variables.TupleVariable,
+            variables.SliceVariable,
+            variables.MappingProxyVariable,
+            variables.FrozenDataClassVariable,
+        ),
+    ):
+        return
+
+    # Inspect actual hash inputs without rehashing keys or invoking user callbacks.
+    pending: list[VariableTracker] = [obj]
+    seen: set[int] = set()
+    has_frozendict = has_process_local_hash = False
+    while pending:
+        item = pending.pop().realize()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        storage_type = None
+        if isinstance(item, variables.FrozenDictVariable):
+            storage_type = torch._frozendict
+            has_frozendict = True
+            pending.extend(key.vt for key in item.items)
+            pending.extend(item.items.values())
+        elif isinstance(item, variables.MappingProxyVariable):
+            pending.append(item.dv_dict)
+        elif (
+            isinstance(item, variables.FrozenDataClassVariable)
+            and item.hash_inputs is not None
+        ):
+            has_frozendict |= item.hash_inputs.has_frozendict
+            has_process_local_hash |= item.hash_inputs.process_local
+        elif isinstance(item, (variables.TupleVariable, variables.SliceVariable)):
+            storage_type = tuple if isinstance(item, variables.TupleVariable) else slice
+            pending.extend(item.items)
+        elif isinstance(item, variables.FrozensetVariable):
+            storage_type = frozenset
+            pending.extend(key.vt for key in item.items)
+        elif ConstantVariable.is_constant_vt(item):
+            leaf = item.value
+            kind = type(leaf)
+            # A numeric leaf can itself have been folded from a process-dependent hash.
+            if not item.is_bytecode_literal and (
+                item.source is None
+                or not is_from_local_source(item.source, only_allow_input=True)
+            ):
+                has_process_local_hash = True
+            if kind is float or kind is complex:
+                has_process_local_hash |= leaf != leaf  # NaNs hash by identity.
+            elif kind is str or kind is bytes:
+                has_process_local_hash |= bool(leaf)
+            else:
+                has_process_local_hash |= (
+                    leaf is not None and kind is not int and kind is not bool
+                )
+        else:
+            has_process_local_hash = True
+        if storage_type is not None and isinstance(
+            item, variables.UserDefinedObjectVariable
+        ):
+            # An override can mix process-specific state into otherwise portable contents.
+            has_process_local_hash |= (
+                mro_lookup(item.python_type(), "__hash__") is not storage_type.__hash__
+            )
+        if has_frozendict and has_process_local_hash:
+            unimplemented(
+                gb_type="Process-dependent frozendict hash in a compiled artifact",
+                context="specializing a frozendict hash",
+                explanation="The hash can differ in the loading process. Embedding its value would change the result.",
+                hints=["Pass the computed hash as an input to the compiled function."],
+            )
+    return HashInputs(has_frozendict, has_process_local_hash)
+
+
 def generic_hash(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -2338,6 +2436,18 @@ def generic_hash(
     from .constant import ConstantVariable, FakeValueKind
 
     h, is_fake = generic_hash_impl(tx, obj)
+    inputs = check_portable_hash(tx, obj)
+    if (
+        inputs is not None
+        and type(obj) is variables.TupleVariable
+        and tx.f_code.co_name == "__hash__"
+        and tx.f_code.co_argcount
+        and isinstance(
+            receiver := tx.symbolic_locals.get(tx.f_code.co_varnames[0]),
+            variables.FrozenDataClassVariable,
+        )
+    ):
+        receiver.record_hash_fields(tx, inputs)
     if is_fake:
         return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
     return ConstantVariable.create(h)

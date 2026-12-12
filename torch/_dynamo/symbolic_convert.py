@@ -2284,10 +2284,12 @@ class InstructionTranslatorBase(
     def _load_const(self, inst: Instruction) -> VariableTracker:
         i = inst.arg
         if i is None:
-            return ConstantVariable.create(value=inst.argval)  # type: ignore[return-value]
+            return ConstantVariable.create_bytecode_literal(inst.argval)
         val = self._constants_cache[i]
         if not val:
-            self._constants_cache[i] = ConstantVariable.create(value=inst.argval)  # type: ignore[call-overload]
+            self._constants_cache[i] = ConstantVariable.create_bytecode_literal(
+                inst.argval
+            )
             val = self._constants_cache[i]
         if val is None:
             raise AssertionError("expected val is not None to be true")
@@ -5045,7 +5047,7 @@ class InstructionTranslatorBase(
             self.PUSH_NULL(inst)
 
     def LOAD_SMALL_INT(self, inst: Instruction) -> None:
-        self.push(VariableTracker.build(self, inst.argval))
+        self.push(ConstantVariable.create_bytecode_literal(inst.argval))
 
     # See
     # https://github.com/python/cpython/blob/f31a89bb901067dd105b00cfa90523cf7ffdbbdd/Python/pylifecycle.c#L881

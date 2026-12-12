@@ -258,8 +258,23 @@ class ConstantVariable(VariableTracker):
 
         return ConstantVariable(value, **kwargs)
 
-    def __init__(self, value: Any = None, **kwargs: Any) -> None:
+    @staticmethod
+    def create_bytecode_literal(value: Any) -> VariableTracker:
+        if type(value) is tuple:
+            return variables.TupleVariable(
+                [ConstantVariable.create_bytecode_literal(v) for v in value],
+                original_tuple=value,
+            )
+        # Pass provenance at creation so shared constants stay untouched.
+        if ConstantVariable.is_base_literal(value):
+            return ConstantVariable.create(value, is_bytecode_literal=True)
+        return ConstantVariable.create(value)
+
+    def __init__(
+        self, value: Any = None, *, is_bytecode_literal: bool = False, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
+        self.is_bytecode_literal = is_bytecode_literal
         if not ConstantVariable.is_base_literal(value):
             raise AssertionError(
                 f"Cannot construct `ConstantVariable` for value of type {type(value)}.\n"

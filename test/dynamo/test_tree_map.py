@@ -384,6 +384,15 @@ class TreeMapCompileTests(TestCase):
         self.assertEqual(result["k"], (None, None))
         self.assertEqual(result, expected)
 
+    def test_optree_literal_none(self):
+        _require_optree(self)
+
+        def fn(x):
+            return x + 1, optree.tree_map(lambda v: v, (None,))
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_constantvariable_handles_none_is_leaf_kwarg(self) -> None:
         _require_optree(self)
 

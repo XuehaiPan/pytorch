@@ -2012,21 +2012,24 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 class TupleVariable(BaseListVariable):  # noqa: RVT001
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
-    _nonvar_fields = {"original_tuple", *BaseListVariable._nonvar_fields}
+    cached_hash: tuple[int, bool] | None = None
+    _nonvar_fields = {"original_tuple", "cached_hash", *BaseListVariable._nonvar_fields}
 
     def __init__(
         self,
         items: list[VariableTracker],
         *,
+        cached_hash: tuple[int, bool] | None = None,
         original_tuple: tuple[Any, ...] | None = None,
         **kwargs: Any,
     ) -> None:
+        self.cached_hash = cached_hash
         self.original_tuple = original_tuple
         super().__init__(items, **kwargs)
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         if "items" in kwargs:
-            kwargs["original_tuple"] = None
+            kwargs.update(original_tuple=None, cached_hash=None)
         return super().clone(**kwargs)
 
     def tp_richcompare_impl(
@@ -2087,7 +2090,24 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
             self, args[0], args[1:], tx=tx
         )
 
+    def check_hash_cache(self) -> None:
+        if self.cached_hash is not None and variables.FrozenDictVariable._has_user_hash(
+            self.items, check_history=True
+        ):
+            unimplemented(
+                gb_type="Tuple hash cache with user-defined hashes",
+                context=self.python_type_name(),
+                explanation="Dynamo cannot preserve this tuple's cached hash without replaying user callbacks.",
+                hints=["Keep the tuple and its hash inside the compiled region."],
+                skip_frame=True,
+            )
+
+    def as_proxy(self) -> Any:
+        self.check_hash_cache()
+        return super().as_proxy()
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        self.check_hash_cache()
         codegen.foreach(self.items)
         codegen.append_output(create_build_tuple(len(self.items)))
 
@@ -2130,24 +2150,28 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
 
-        if (
-            torch._has_frozendict
-            and self.source
-            and variables.FrozenDictVariable._has_user_hash(self.items)
-        ):
-            unimplemented(
-                gb_type="Sourced tuple with user-defined hashes",
-                context="tuple.__hash__",
-                explanation="The cached hash of a tuple can skip callbacks when rehashing its members.",
-                hints=["Construct the tuple inside the compiled region."],
-            )
+        if torch._has_frozendict:
+            if self.cached_hash is not None:
+                return self.cached_hash
+            if self.source and variables.FrozenDictVariable._has_user_hash(
+                self.items, check_history=True
+            ):
+                unimplemented(
+                    gb_type="Sourced tuple with user-defined hashes",
+                    context="tuple.__hash__",
+                    explanation="The cached hash of a tuple can skip callbacks when rehashing its members.",
+                    hints=["Construct the tuple inside the compiled region."],
+                )
         is_fake = False
         raw_hashes = []
         for item in self.items:
             h, fake = generic_hash_impl(tx, item)
             is_fake = is_fake or fake
             raw_hashes.append(RawHash(h))
-        return hash(tuple(raw_hashes)), is_fake
+        result = hash(tuple(raw_hashes)), is_fake
+        if torch._has_frozendict and not self.source:
+            self.cached_hash = result
+        return result
 
 
 class ByteArrayVariable(VariableTracker):

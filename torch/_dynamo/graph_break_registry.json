@@ -2713,6 +2713,36 @@
       ]
     }
   ],
+  "GB2541": [
+    {
+      "Gb_type": "Tuple hash cache with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "Dynamo cannot preserve this tuple's cached hash without replaying user callbacks.",
+      "Hints": [
+        "Keep the tuple and its hash inside the compiled region."
+      ]
+    }
+  ],
+  "GB2160": [
+    {
+      "Gb_type": "Process-dependent frozendict hash in a compiled artifact",
+      "Context": "specializing a frozendict hash",
+      "Explanation": "The hash can differ in the loading process. Embedding its value would change the result.",
+      "Hints": [
+        "Pass the computed hash as an input to the compiled function."
+      ]
+    }
+  ],
+  "GB5038": [
+    {
+      "Gb_type": "Preexisting frozendict with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "The builtin may have cached a hash before user-defined keys or values changed. Dynamo cannot inspect that cache.",
+      "Hints": [
+        "Construct the frozendict inside the compiled function."
+      ]
+    }
+  ],
   "GB0143": [
     {
       "Gb_type": "Unsupported conversion for slice assignment",
