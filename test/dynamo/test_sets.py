@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
+from torch.utils._ordered_set import OrderedSet
 
 
 class SetSubclass(set):
@@ -319,6 +320,51 @@ class MiscTests(torch._dynamo.test_case.TestCase):
 @instantiate_parametrized_tests
 class DictSetOperandTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("cls", [set, OrderedSet])
+    def test_set_self_difference(self, cls):
+        def fn(x, s):
+            local = cls([1, 2])
+            if cls is OrderedSet:
+                local -= local
+            else:
+                local.difference_update([1], local)
+            s.difference_update(s)
+            return x + len(local) + len(s)
+
+        s = cls([1, 2])
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x, s), x)
+        self.assertFalse(s)
+
+    def test_set_iterator_after_mapping_update(self):
+        def fn(x):
+            s = set()
+            s.update({1: x, 2: x})
+            it = iter(s)
+            next(it)
+            s.add(3)
+            try:
+                return x + next(it)
+            except RuntimeError:
+                return x - 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("clear", [False, True])
+    def test_set_iteration_after_bulk_updates(self, clear):
+        def fn(x):
+            s = set({1: x})
+            if clear:
+                s.clear()
+                s.update({1, 2})
+            else:
+                s.update({2: x})
+            return x + next(iter(s)), tuple(s)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @parametrize("mapping_type", (dict, OrderedDict))
     @parametrize(

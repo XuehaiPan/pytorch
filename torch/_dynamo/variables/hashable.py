@@ -101,6 +101,7 @@ class HashableTracker:
     """
 
     _MISSING = object()
+    _copying_distinct = False
 
     def __init__(self, vt: VariableTracker) -> None:
         # We specialize SymNodes
@@ -194,7 +195,7 @@ class HashableTracker:
         Returns:
             True if the underlying variable trackers are Python-equal, False otherwise
         """
-        if not isinstance(other, HashableTracker):
+        if self._copying_distinct or not isinstance(other, HashableTracker):
             return False
         if self.vt is other.vt:
             return True

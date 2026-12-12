@@ -4278,6 +4278,16 @@
       ]
     }
   ],
+  "GB8053": [
+    {
+      "Gb_type": "Unknown set layout after mutation",
+      "Context": "self.python_type_name()",
+      "Explanation": "Set iteration after mutation depends on the original table layout and the sequence of updates.",
+      "Hints": [
+        "Pass the updated set into the compiled function."
+      ]
+    }
+  ],
   "GB0217": [
     {
       "Gb_type": "unsupported hasattr operation",

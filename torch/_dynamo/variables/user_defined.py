@@ -155,6 +155,7 @@ from .object_protocol import (
     mro_lookup,
     pydict_check,
     pyfrozendict_check,
+    pyfrozendict_checkexact,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -5882,7 +5883,10 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
             # than re-hashing every element.
             if init_args:
                 arg = init_args[0]
-                if isinstance(arg, (SetVariable, ConstDictVariable)):
+                if pyfrozendict_checkexact(arg):
+                    items = set(arg.items)
+                    kwargs["frozen_seed"] = arg
+                elif isinstance(arg, (SetVariable, ConstDictVariable)):
                     items = list(arg.items.keys())
                 else:
                     items = unpack_iterable(tx, arg)

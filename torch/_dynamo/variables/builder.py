@@ -62,7 +62,7 @@ from torch._dynamo.utils import (
     set_feature_use,
 )
 from torch._functorch._aot_autograd.utils import is_async_collective_tensor_type
-from torch._guards import TracingContext
+from torch._guards import Guard, TracingContext
 from torch._higher_order_ops.flat_apply import flat_apply
 from torch._higher_order_ops.torchbind import call_torchbind
 from torch._library.opaque_object import (
@@ -776,6 +776,42 @@ def _build_dict_items(
     return items
 
 
+def literal_key_guards(
+    key: object, key_source: Source, seen: set[int]
+) -> tuple[list[Guard], list[Guard]]:
+    key_guards: list[Guard] = []
+    member_guards: list[Guard] = []
+
+    def guard_key(obj: Any, source: Source, *, ordered: bool = False) -> None:
+        # Guard tuple elements separately. Whole-tuple equality can invoke
+        # user code on a replacement element before checking its type.
+        guards = member_guards if ordered else key_guards
+        if type(obj) is not tuple and type(obj) is not frozenset:
+            guards.append(source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            return
+        if id(obj) in seen:
+            guards.append(source.make_guard(GuardBuilder.ID_MATCH))
+            return
+        seen.add(id(obj))
+        guards.append(source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        if type(obj) is frozenset:
+            if not ordered:
+                guards.append(
+                    source.make_guard(
+                        functools.partial(GuardBuilder.EQUALS_MATCH, literal_set=True)
+                    )
+                )
+            ordered = True
+        item_source = (
+            NonSerializableSetGetItemSource if type(obj) is frozenset else GetItemSource
+        )
+        for index, member in enumerate(obj):
+            guard_key(member, item_source(source, index), ordered=ordered)
+
+    guard_key(key, key_source)
+    return key_guards, member_guards
+
+
 class VariableBuilder:
     """Wrap a python value in a VariableTracker() instance"""
 
@@ -1163,36 +1199,6 @@ class VariableBuilder:
         member_guards = []
         seen: set[int] = set()
 
-        def guard_key(obj: Any, source: Source, *, ordered: bool = False) -> None:
-            # Guard tuple elements separately. Whole-tuple equality can invoke
-            # user code on a replacement element before checking its type.
-            guards = member_guards if ordered else key_guards
-            if type(obj) is not tuple and type(obj) is not frozenset:
-                guards.append(source.make_guard(GuardBuilder.CONSTANT_MATCH))
-                return
-            if id(obj) in seen:
-                guards.append(source.make_guard(GuardBuilder.ID_MATCH))
-                return
-            seen.add(id(obj))
-            guards.append(source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-            if type(obj) is frozenset:
-                if not ordered:
-                    guards.append(
-                        source.make_guard(
-                            functools.partial(
-                                GuardBuilder.EQUALS_MATCH, literal_set=True
-                            )
-                        )
-                    )
-                ordered = True
-            item_source = (
-                NonSerializableSetGetItemSource
-                if type(obj) is frozenset
-                else GetItemSource
-            )
-            for index, member in enumerate(obj):
-                guard_key(member, item_source(source, index), ordered=ordered)
-
         for i, (key, value_item) in enumerate(frozendict_items(value)):
             if FrozenDictVariable._has_unsafe_hash(key):
                 unimplemented(
@@ -1208,7 +1214,9 @@ class VariableBuilder:
                 # An aggregate can share children. Keep its stored hash and defer
                 # inspecting its contents until the mapping's keys are observed.
                 if literal:
-                    guard_key(key, key_source)
+                    outer, members = literal_key_guards(key, key_source, seen)
+                    key_guards.extend(outer)
+                    member_guards.extend(members)
                 else:
                     key_guards.append(key_source.make_guard(GuardBuilder.ID_MATCH))
                 lazy_key = LazyVariableTracker.create(key, key_source, tx=self.tx)

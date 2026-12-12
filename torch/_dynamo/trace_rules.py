@@ -50,7 +50,7 @@ from torch._environment import is_fbcode
 from torch._utils import normalize_path_separator
 from torch.utils import _config_module
 
-from . import config
+from . import config, polyfills
 from .resume_execution import TORCH_DYNAMO_RESUME_IN_PREFIX
 from .utils import (
     getfile,
@@ -4237,6 +4237,7 @@ BUILTIN_CALLABLES: dict[Callable[..., Any], type[VariableTracker]] = {
 
 if torch._has_frozendict:
     BUILTIN_CALLABLES[torch._frozendict] = FrozenDictBuiltinVariable
+    BUILTIN_CALLABLES[polyfills._frozendict_fromkeys] = BuiltinVariable
 
 
 def lookup_callable(obj: Callable[..., Any]) -> type[VariableTracker] | None:

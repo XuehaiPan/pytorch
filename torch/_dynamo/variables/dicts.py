@@ -2402,22 +2402,19 @@ class FrozenDictVariable(VariableTracker):
     ) -> VariableTracker:
         return self
 
-    def frozen_deferred_operator(
-        self: VariableTracker,
+    def frozen_fromkeys(
+        self,
         tx: "InstructionTranslatorBase",
-        *args: Any,
-        **kwargs: Any,
-    ) -> NoReturn:
-        unimplemented(
-            gb_type="frozendict operators",
-            context="frozendict",
-            explanation="Dynamo does not yet support these frozendict operators.",
-            hints=[*graph_break_hints.SUPPORTABLE],
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return VariableTracker.build(tx, torch._frozendict).call_method(
+            tx, "fromkeys", args, kwargs
         )
 
     tp_methods = {
         "copy": Method(frozen_copy),
-        "fromkeys": Method(frozen_deferred_operator),
+        "fromkeys": Method(frozen_fromkeys),
         "get": Method(ConstDictVariable.dict_get),
         "keys": Method(frozen_keys),
         "values": Method(frozen_values),

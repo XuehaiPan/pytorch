@@ -15,6 +15,7 @@ while preserving proper aliasing semantics. Sets are modeled internally as
 dictionaries with None values.
 """
 
+import copy
 import functools
 import operator
 import types
@@ -25,9 +26,15 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
-from ..exc import raise_observed_exception, raise_type_error
+from ..exc import raise_observed_exception, raise_type_error, unimplemented
 from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..source import is_constant_source, is_from_local_source
+from ..source import (
+    AttrSource,
+    CallFunctionNoArgsSource,
+    is_constant_source,
+    is_from_local_source,
+    NonSerializableSetGetItemSource,
+)
 from ..utils import (
     _item_debug_repr,
     check_positional,
@@ -43,7 +50,13 @@ from ..utils import (
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker, is_hashable
-from .object_protocol import pyanyset_check, pyset_check, repr_guard
+from .object_protocol import (
+    pyanydict_checkexact,
+    pyanyset_check,
+    pyfrozendict_checkexact,
+    pyset_check,
+    repr_guard,
+)
 
 
 if TYPE_CHECKING:
@@ -64,6 +77,34 @@ def set_copy(obj: VariableTracker) -> VariableTracker:
     storage so mutations don't bleed into the input.
     """
     return obj._new_set(obj.items.keys())  # type: ignore[missing-attribute]
+
+
+def _replay_set_updates(updates: Iterable[tuple[str, tuple[Any, ...]]]) -> set[Any]:
+    # Both bulk updates and temporary entries affect the final table size and
+    # probe chains. Use the same operations during tracing and reconstruction.
+    result: set[Any] = set()
+    for kind, keys in updates:
+        if kind == "mapping":
+            result.update(dict.fromkeys(keys))
+        elif kind == "set":
+            result.update(set(keys))
+        elif kind == "discard":
+            result.discard(keys[0])
+        elif kind == "pop":
+            result.pop()
+        else:
+            result.update(keys)
+    return result
+
+
+class _SetEntry:
+    """Replay table placement without repeating user equality callbacks."""
+
+    def __init__(self, key: HashableTracker) -> None:
+        self.key = key
+
+    def __hash__(self) -> int:
+        return hash(self.key)
 
 
 class BaseSetVariable(VariableTracker):
@@ -105,7 +146,12 @@ class BaseSetVariable(VariableTracker):
                 return VariableTracker.build(tx, f"{name}(...)")
             if not self.items:
                 return VariableTracker.build(tx, f"{name}()")
-            items = ", ".join(tracked_repr(tx, item.vt) for item in self.set_items)
+            keys = (
+                self.iteration_items(tx)
+                if self.layout_ops is not None or self.frozen_seed is not None
+                else self.set_items
+            )
+            items = ", ".join(tracked_repr(tx, item.vt) for item in keys)
         if self.python_type() is set:
             return VariableTracker.build(tx, f"{{{items}}}")
         return VariableTracker.build(tx, f"{name}({{{items}}})")
@@ -113,6 +159,10 @@ class BaseSetVariable(VariableTracker):
     def __init__(
         self,
         items: Iterable[VariableTracker | HashableTracker],
+        *,
+        frozen_seed: "variables.FrozenDictVariable | None" = None,
+        unknown_layout: bool = False,
+        layout_ops: list[tuple[str, tuple[HashableTracker, ...]]] | None = None,
         **kwargs: Any,
     ) -> None:
         # .clone() passes these arguments in kwargs but they're recreated below
@@ -122,6 +172,9 @@ class BaseSetVariable(VariableTracker):
             kwargs.pop("should_reconstruct_all")
 
         super().__init__(**kwargs)
+        self.frozen_seed = frozen_seed
+        self.unknown_layout = unknown_layout
+        self.layout_ops = layout_ops.copy() if layout_ops is not None else None
 
         # Items can be either VariableTrackers or HashableTrackers (from set ops).
         # For VariableTrackers, realize them to ensure aliasing guards are installed
@@ -137,13 +190,154 @@ class BaseSetVariable(VariableTracker):
                 hashable_items.append(HashableTracker(item.realize()))
         # Internal representation as dict allows for simple integration with
         # OrderedSet, notably polyfills. Using set moves complexity to OrderedSet
-        self.items = dict.fromkeys(hashable_items, BaseSetVariable._default_value())
+        self.items = (
+            self._distinct_items(hashable_items)
+            if frozen_seed is not None
+            else dict.fromkeys(hashable_items, BaseSetVariable._default_value())
+        )
         self.should_reconstruct_all = (
             not is_from_local_source(self.source) if self.source else True
         )
-        self.original_items = dict.fromkeys(
-            hashable_items, BaseSetVariable._default_value()
+        self.original_items = self.items.copy()
+
+    @classmethod
+    def from_frozen_mapping(
+        cls, mapping: "variables.FrozenDictVariable"
+    ) -> "BaseSetVariable":
+        return cls(
+            # Let set_update_dict_lock_held determine collision order and equality.
+            set(mapping.items),
+            frozen_seed=mapping,
+            mutation_type=ValueMutationNew(),
         )
+
+    @staticmethod
+    def _distinct_items(
+        keys: Iterable[HashableTracker],
+    ) -> dict[HashableTracker, VariableTracker]:
+        # These keys already compared distinct during set insertion. Keep the
+        # exact tracker type: a subclass would get reflected comparison priority
+        # when merging into a set with ordinary keys.
+        entries = [copy.copy(k) for k in keys]
+        for entry in entries:
+            entry._copying_distinct = True
+        result = dict.fromkeys(entries, BaseSetVariable._default_value())
+        for entry in entries:
+            entry._copying_distinct = False
+        return result
+
+    def _record_update(self, kind: str, keys: Iterable[HashableTracker]) -> None:
+        if type(self) is not SetVariable:
+            return
+        if self.layout_ops is None:
+            if self.frozen_seed is not None:
+                self.layout_ops = [("mapping", tuple(self.frozen_seed.items))]
+            elif kind == "mapping" and not self.source and not self.items:
+                self.layout_ops = []
+            elif kind in ("mapping", "set"):
+                self.unknown_layout = True
+        if self.layout_ops is not None:
+            self.layout_ops.append((kind, tuple(keys)))
+
+    def _forget_layout(self) -> None:
+        if self.frozen_seed is not None or self.layout_ops is not None:
+            self.unknown_layout = True
+            self.layout_ops = []
+
+    def _check_layout(self) -> None:
+        # Only replay keys with callback-free hashing and equality.
+        if self.unknown_layout or (
+            self.layout_ops is not None
+            and any(
+                not isinstance(key.vt, ConstantVariable)
+                for _, keys in self.layout_ops
+                for key in keys
+            )
+        ):
+            unimplemented(
+                gb_type="Unknown set layout after mutation",
+                context=self.python_type_name(),
+                explanation="Set iteration after mutation depends on the original table layout and the sequence of updates.",
+                hints=["Pass the updated set into the compiled function."],
+                skip_frame=True,
+                preserve_skip_frame_after_inline=True,
+                apply_to_code=False,
+            )
+
+    def fromkeys_keys(
+        self, tx: "InstructionTranslatorBase"
+    ) -> Iterable[HashableTracker]:
+        if self.source and not is_constant_source(self.source):
+            from .builder import literal_key_guards
+
+            tx.output.guard_on_key_order.add(self.source)
+            # A whole-set equality check conflates True and 1 even inside a tuple.
+            seen: set[int] = set()
+            for index, key in enumerate(self.original_items):
+                if key.vt.source is None:
+                    source = NonSerializableSetGetItemSource(self.source, index)
+                    outer, members = literal_key_guards(
+                        tx.output.resolve_source_value(source), source, seen
+                    )
+                    install_guard(*outer, *members)
+            if not tx.output.side_effects.is_modified(self):
+                return self.items.keys()
+            if (
+                self.layout_ops is None
+                and type(self) is SetVariable
+                and len(self.items) > 1
+            ):
+                # Popping every entry can leave dummy slots even at the
+                # initial capacity. Only a traced clear() resets the layout.
+                if not self.original_items:
+                    self.unknown_layout = True
+                else:
+                    size = CallFunctionNoArgsSource(
+                        AttrSource(self.source, "__sizeof__")
+                    )
+                    install_guard(size.make_guard(GuardBuilder.CONSTANT_MATCH))
+                    if tx.output.resolve_source_value(size) != set().__sizeof__():
+                        self.unknown_layout = True
+        if self.layout_ops and len(self.layout_ops) == 1 and not self.unknown_layout:
+            kind, keys = self.layout_ops[0]
+            if kind == "mapping" and len(keys) == len(self.items):
+                # Already distinct. Replay the bulk resize with stored hashes
+                # without comparing colliding user keys a second time.
+                layout = set(dict.fromkeys(_SetEntry(key) for key in keys))
+                return [entry.key for entry in layout]
+        self._check_layout()
+        if self.layout_ops is not None:
+            return _replay_set_updates(self.layout_ops)
+        if self.frozen_seed is not None:
+            return self.items.keys()
+        return [entry.key for entry in {_SetEntry(key) for key in self.items}]
+
+    def reconstruct_set_layout(self, codegen: "PyCodegen") -> bool:
+        if self.frozen_seed is not None:
+            self.frozen_seed.check_reconstruction()
+        if self.layout_ops is not None and self.source is None:
+            self._check_layout()
+            codegen.add_push_null(
+                lambda: codegen.load_import_from(__name__, "_replay_set_updates")
+            )
+            for kind, keys in self.layout_ops:
+                codegen.append_output(codegen.create_load_const(kind))
+                codegen.foreach([key.vt for key in keys])
+                codegen.append_output(create_instruction("BUILD_TUPLE", arg=len(keys)))
+                codegen.append_output(create_instruction("BUILD_TUPLE", arg=2))
+            codegen.append_output(
+                create_instruction("BUILD_TUPLE", arg=len(self.layout_ops))
+            )
+            codegen.call_function(1, False)
+            return True
+        if self.frozen_seed is None:
+            return False
+        codegen.add_push_null(
+            lambda: codegen.load_import_from("builtins", self.python_type().__name__)
+        )
+        codegen(self.frozen_seed)
+        codegen.call_function(1, False)
+        return True
 
     @property
     def set_items(self) -> set["HashableTracker"]:
@@ -161,7 +355,12 @@ class BaseSetVariable(VariableTracker):
         # Avoid the base implementation, which probes as_python_constant() and
         # thus rebuilds a real set, re-hashing the elements (wrong for elements
         # with a side-effecting __hash__).  Check element constness directly.
-        return all(k.vt.is_python_constant() for k in self.set_items)
+        # Folding the construction can change the table layout and reuse the result.
+        return (
+            self.frozen_seed is None
+            and self.layout_ops is None
+            and all(k.vt.is_python_constant() for k in self.set_items)
+        )
 
     def __contains__(self, vt: VariableTracker) -> bool:
         if not isinstance(vt, VariableTracker):
@@ -191,7 +390,19 @@ class BaseSetVariable(VariableTracker):
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
-        return [x.vt for x in self.items]
+        return [x.vt for x in self.iteration_items(tx)]
+
+    def iteration_items(
+        self, tx: "InstructionTranslatorBase"
+    ) -> dict[HashableTracker, VariableTracker]:
+        if self.layout_ops is not None or (self.source and type(self) is SetVariable):
+            ordered = list(self.fromkeys_keys(tx))
+            # Keep the backing dictionary alive so outstanding iterators see
+            # size changes even when we need a different traversal order.
+            if any(a.vt is not b.vt for a, b in zip(ordered, self.items, strict=True)):
+                self.items.clear()
+                self.items.update(self._distinct_items(ordered))
+        return self.items
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         from torch._dynamo.variables.base import AttributeMutationNew, ValueMutationNew
@@ -290,7 +501,9 @@ class BaseSetVariable(VariableTracker):
                     "set result. Keep the key set and order stable."
                 ),
             )
-        if isinstance(other, (BaseSetVariable, ConstDictVariable)):
+        if isinstance(other, (BaseSetVariable, ConstDictVariable)) or (
+            pyfrozendict_checkexact(other) and not isinstance(self, OrderedSetVariable)
+        ):
             return list(other.items.keys())
         return [HashableTracker(x) for x in unpack_iterable(tx, other)]
 
@@ -335,7 +548,11 @@ class BaseSetVariable(VariableTracker):
         # OrderedSet is excluded because its methods are pure Python, so there
         # is no C fast path to mirror.
         if (
-            not any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
+            not any(
+                isinstance(a, (BaseSetVariable, ConstDictVariable))
+                or pyfrozendict_checkexact(a)
+                for a in args
+            )
             and check_constant_args(args, kwargs)
             and self.python_type() in (set, frozenset)
         ):
@@ -366,11 +583,28 @@ class BaseSetVariable(VariableTracker):
         fast = self._try_fast_set_method(tx, "intersection", args, kwargs)
         if fast is not None:
             return fast
+        return self._new_set(self._intersection_items(tx, args))
+
+    def _intersection_items(
+        self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
+    ) -> dict[HashableTracker, VariableTracker]:
         out_items = dict(self.items)
         for other in args:
-            other_keys = set(self._operand_keys(tx, other))
-            out_items = {k: v for k, v in out_items.items() if k in other_keys}
-        return self._new_set(out_items)
+            if pyfrozendict_checkexact(other) and not isinstance(
+                self, OrderedSetVariable
+            ):
+                # set_intersection consumes an iterable only until every member matched.
+                matched = {}
+                for key in self._iter_operand_keys(tx, other):
+                    if key in out_items:
+                        matched[key] = BaseSetVariable._default_value()
+                        if len(matched) == len(out_items):
+                            break
+                out_items = matched
+            else:
+                other_keys = set(self._operand_keys(tx, other))
+                out_items = {k: v for k, v in out_items.items() if k in other_keys}
+        return out_items
 
     def union(
         self,
@@ -381,6 +615,12 @@ class BaseSetVariable(VariableTracker):
         fast = self._try_fast_set_method(tx, "union", args, kwargs)
         if fast is not None:
             return fast
+        if (
+            len(args) == 1
+            and pyfrozendict_checkexact(args[0])
+            and not isinstance(self, OrderedSetVariable)
+        ):
+            return self._new_set(set(self.items.keys()).union(args[0].items))
         out_items = dict(self.items)
         for other in args:
             for key in self._operand_keys(tx, other):
@@ -460,7 +700,7 @@ class BaseSetVariable(VariableTracker):
 
         if self.source and not is_constant_source(self.source):
             tx.output.guard_on_key_order.add(self.source)
-        return SetIterator.create(self.items)
+        return SetIterator.create(self.iteration_items(tx))
 
     def nb_or_impl(
         self,
@@ -528,7 +768,7 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return VariableTracker.build(tx, len(self.set_items))
+        return VariableTracker.build(tx, len(self.items))
 
     def tp_richcompare_impl(
         self,
@@ -630,6 +870,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.reconstruct_set_layout(codegen):
+            return
         codegen.foreach([x.vt for x in self.set_items])
         codegen.append_output(create_instruction("BUILD_SET", arg=len(self.set_items)))
 
@@ -649,7 +891,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     ) -> VariableTracker:
         # Convert add to __setitem__ with None value
         tx.output.side_effects.mutation(self)
-        self.items[HashableTracker(args[0])] = BaseSetVariable._default_value()
+        key = HashableTracker(args[0])
+        self._record_update("add", (key,))
+        self.items[key] = BaseSetVariable._default_value()
         return ConstantVariable.create(None)
 
     def pop(
@@ -659,13 +903,20 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         try:
-            key = self.set_items.pop()
+            if self.frozen_seed is not None and self.layout_ops is None and self.items:
+                key = next(iter(self.items))
+            elif self.layout_ops is not None:
+                self._check_layout()
+                key = _replay_set_updates(self.layout_ops).pop()
+            else:
+                key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         # Reuse the selected key's cached hash for deletion.
         self.items.pop(key)
+        self._record_update("pop", ())
         return key.vt
 
     def intersection_update(
@@ -674,13 +925,11 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        kept = dict(self.items)
-        for other in args:
-            other_keys = set(self._operand_keys(tx, other))
-            kept = {k: v for k, v in kept.items() if k in other_keys}
+        kept = self._intersection_items(tx, args)
         tx.output.side_effects.mutation(self)
         self.should_reconstruct_all = True
         self.items.clear()
+        self._forget_layout()
         self.items.update(kept)
         return ConstantVariable.create(None)
 
@@ -693,7 +942,11 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         self.should_reconstruct_all = True
         for other in args:
-            for key in self._operand_keys(tx, other):
+            if other is self:
+                SetVariable.clear(self, tx, [], {})
+                continue
+            self._forget_layout()
+            for key in self._iter_operand_keys(tx, other):
                 self.items.pop(key, None)
         return ConstantVariable.create(None)
 
@@ -711,6 +964,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         self.should_reconstruct_all = True
         self.items.clear()
+        self._forget_layout()
         self.items.update(new_items)
         return ConstantVariable.create(None)
 
@@ -724,7 +978,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             return None
         tx.output.side_effects.mutation(self)
         for other in args:
-            for key in self._operand_keys(tx, other):
+            keys = self._operand_keys(tx, other)
+            if pyanydict_checkexact(other):
+                self._record_update("mapping", keys)
+            elif isinstance(other, (SetVariable, FrozensetVariable)):
+                self._record_update("set", keys)
+            else:
+                self._record_update("add", keys)
+            for key in keys:
                 self.items.setdefault(key, BaseSetVariable._default_value())
         return ConstantVariable.create(None)
 
@@ -742,7 +1003,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         # sq_contains validated/normalized args[0]; a set key was coerced to
         # a frozenset, so pop that same normalized key.
         key = args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
-        self.items.pop(HashableTracker(key))
+        self.items.pop(hashed := HashableTracker(key))
+        self._record_update("discard", (hashed,))
         return ConstantVariable.create(None)
 
     def discard(
@@ -759,7 +1021,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             key = (
                 args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
             )
-            self.items.pop(HashableTracker(key))
+            self.items.pop(hashed := HashableTracker(key))
+            self._record_update("discard", (hashed,))
         return ConstantVariable.create(None)
 
     def clear(
@@ -771,6 +1034,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         self.items.clear()
+        self.frozen_seed = None
+        self.unknown_layout = False
+        self.layout_ops = [] if type(self) is SetVariable else None
         return ConstantVariable.create(None)
 
     def tp_init_impl(
@@ -785,6 +1051,10 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         self.items.clear()
         self.items.update(temp_set_vt.items)  # type: ignore[attr-defined]
+        if isinstance(temp_set_vt, SetVariable):
+            self.frozen_seed = temp_set_vt.frozen_seed
+            self.layout_ops = temp_set_vt.layout_ops
+            self.unknown_layout = temp_set_vt.unknown_layout
         return ConstantVariable.create(None)
 
     def nb_inplace_or_impl(
@@ -795,6 +1065,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             return ConstantVariable.create(NotImplemented)
 
         tx.output.side_effects.mutation(self)
+        self._forget_layout()
         self.items.update(other.items)  # type: ignore[missing-attribute]
         return self
 
@@ -809,6 +1080,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         # Removal-only, so has_new_items() alone would miss it and the
         # mutation replay would be skipped (difference_update sets this too).
         self.should_reconstruct_all = True
+        self._forget_layout()
         for k in list(other.items.keys()):  # type: ignore[missing-attribute]
             self.items.pop(k, None)
         return self
@@ -1220,6 +1492,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
             no_keywords(tx, "frozenset", kwargs)
         check_positional(tx, cls.__name__, len(args) - 1, 0, 1)
         if cls is frozenset:
+            if len(args) > 1 and pyfrozendict_checkexact(args[1]):
+                return FrozensetVariable.from_frozen_mapping(args[1])
             init_args = unpack_iterable(tx, args[1]) if len(args) > 1 else []
             return FrozensetVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
@@ -1227,6 +1501,8 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
         )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.reconstruct_set_layout(codegen):
+            return
         codegen.add_push_null(
             lambda: codegen.extend_output(
                 [
@@ -1305,18 +1581,10 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # frozenset is hashable, unlike set (SetVariable.tp_hash_impl raises TypeError).
         # CPython frozenset_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/setobject.c#L769
-        from .hashable import RawHash
-        from .object_protocol import generic_hash_impl
-
-        if self.is_python_constant():
-            return hash(self.as_python_constant()), False
-        is_fake = False
-        raw_hashes = []
-        for item in self.set_items:
-            h, fake = generic_hash_impl(tx, item.vt)
-            is_fake = is_fake or fake
-            raw_hashes.append(RawHash(h))
-        return hash(frozenset(raw_hashes)), is_fake
+        # The set already resolved equality. Keep one stored hash per member,
+        # including distinct keys with the same hash.
+        is_fake = any(key._hash_is_identity for key in self.items)
+        return hash(frozenset(_SetEntry(key) for key in self.items)), is_fake
 
 
 class DictKeySetVariable(BaseSetVariable):
