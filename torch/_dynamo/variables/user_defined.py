@@ -5641,9 +5641,14 @@ class DefaultDictVariable(ConstDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
         if pyfrozendict_check(other_):
-            return variables.FrozenDictVariable.frozen_deferred_operator(
-                other_, tx, [], {}
-            )
+            cls = VariableTracker.build(tx, type).call_function(tx, [self_], {})
+            new = cls.call_function(tx, [self_.default_factory, left], {})
+            if not isinstance(new, ConstDictVariable):
+                raise_observed_exception(
+                    SystemError, tx, args=["bad argument to internal function"]
+                )
+            ConstDictVariable.dict_update(new, tx, [right], {})
+            return new
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
 

@@ -135,7 +135,8 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x, mapping), expected)
 
-    def test_keys_probe_before_storage_merge(self):
+    @parametrize("operation", ["construct", "copy", "left", "right"])
+    def test_keys_probe_before_storage_merge(self, operation):
         class Mapping(dict):
             @property
             def keys(self):
@@ -143,6 +144,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         def fn(x, mapping):
             try:
+                if operation == "copy":
+                    return x + len(mapping.copy())
+                if operation == "left":
+                    return x + len(mapping | builtins.frozendict(b=1))
+                if operation == "right":
+                    return x + len(builtins.frozendict(b=1) | mapping)
                 return x + len(builtins.frozendict(mapping))
             except RuntimeError:
                 return x - 1
@@ -1294,6 +1301,445 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("construct", [False, True])
+    @parametrize("empty", [False, True])
+    def test_repr_and_str(self, construct, empty):
+        def fn(x, mapping):
+            if construct:
+                mapping = builtins.frozendict(mapping)
+            return x + 1, repr(mapping), str(mapping), mapping.__repr__()
+
+        contents = {} if empty else {"b": [1, 2], 3: "a'b\\c"}
+        mapping = contents if construct else builtins.frozendict(contents)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("construct", [False, True])
+    def test_repr_recursive(self, construct):
+        def fn(x, mapping):
+            if construct:
+                values = []
+                mapping = builtins.frozendict(a=values)
+                values.append(mapping)
+            return x + 1, repr(mapping), str(mapping)
+
+        values = []
+        mapping = builtins.frozendict(a=values)
+        values.append(mapping)
+        x = torch.ones(1)
+        expected = fn(x, mapping)
+        self.assertEqual(expected[1], "frozendict({'a': [frozendict({...})]})")
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping), expected
+        )
+
+    def test_repr_custom_children(self):
+        class Child:
+            def __repr__(self):
+                return "child"
+
+        def fn(x):
+            child = Child()
+            mapping = builtins.frozendict({child: builtins.frozendict(a=child)})
+            return x + 1, repr(mapping), str(mapping)
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertEqual(expected[1], "frozendict({child: frozendict({'a': child})})")
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_repr_child_returns_str_subclass(self):
+        class Text(str):
+            __slots__ = ()
+
+            def __format__(self, spec):
+                raise AssertionError("unexpected __format__")
+
+        class Child:
+            def __init__(self, text):
+                self.text = text
+
+            def __repr__(self):
+                return self.text
+
+        def fn(x, mapping):
+            return x + 1, repr(mapping)
+
+        child = Child(Text("example"))
+        mapping = builtins.frozendict(a=child)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping),
+            fn(x, mapping),
+        )
+
+    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
+    @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])
+    def test_dict_descriptors(self, mapping_type, name):
+        def fn(x):
+            op = getattr(mapping_type, name)
+            return (
+                x + 1,
+                op(mapping_type(a=x), builtins.frozendict(a=x)),
+                op(mapping_type(a=x), builtins.frozendict(b=x)),
+                op(mapping_type(a=x), builtins.frozendict(b=x + 1)),
+            )
+
+        x = torch.randn(3)
+        expected = fn(x)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        if mapping_type is not dict and name in ("__or__", "__ror__"):
+            self.assertIs(type(actual[-1]), mapping_type)
+            self.assertEqual(list(actual[-1].items()), list(expected[-1].items()))
+
+    @parametrize("other_type", [dict, getattr(builtins, "frozendict", dict)])
+    def test_equality_unequal_values(self, other_type):
+        def fn(x):
+            left = builtins.frozendict(a=1, b=2)
+            right = other_type(a=1, b=3)
+            return x + 1, left == right, right == left, left != right, right != left
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_union_empty_hook_registry_identity(self):
+        frozen = builtins.frozendict(v=1)
+
+        def fn(x, module):
+            result = frozen | module._forward_hooks
+            return x + 1, result, result is frozen
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for kind in (dict, OrderedDict, dict):
+            module = torch.nn.Identity()
+            module._forward_hooks = kind()
+            actual = compiled(x, module)
+            self.assertEqual(actual, fn(x, module))
+            self.assertIs(actual[1] is frozen, kind is dict)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("mapping_type", [OrderedDict, defaultdict])
+    @parametrize("reverse", [False, True])
+    @parametrize("direct", [False, True])
+    def test_union_preserves_mutable_mapping_type(self, mapping_type, reverse, direct):
+        def fn(x):
+            mapping = (
+                defaultdict(int, a=x)
+                if mapping_type is defaultdict
+                else mapping_type(a=x)
+            )
+            frozen = builtins.frozendict(a=x + 1, b=x + 2)
+            if direct:
+                return mapping.__ror__(frozen) if reverse else mapping.__or__(frozen)
+            return frozen | mapping if reverse else mapping | frozen
+
+        x = torch.randn(3)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), type(expected))
+        self.assertEqual(list(result), list(expected))
+        self.assertEqual(result, expected)
+        if isinstance(expected, defaultdict):
+            self.assertIs(result.default_factory, int)
+
+    @parametrize(
+        "operation",
+        [
+            lambda d: d | builtins.frozendict(),
+            lambda d: builtins.frozendict(a=0) | d,
+        ],
+    )
+    def test_dict_key_guard_invalidation(self, operation):
+        def fn(x, mapping):
+            result = operation(mapping)
+            return x + len(result), tuple(result)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for mapping in ({}, {"a": 1}, {"a": 2}, {"a": 1, "b": 2}, {"c": 1, "d": 2}):
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 4)
+
+    def test_ordered_subclass_union(self):
+        class Child(OrderedDict):
+            pass
+
+        def fn(x, d):
+            right = builtins.frozendict(b=x)
+            return Child(a=x) | right, d | right
+
+        args = torch.ones(1), Child(a=2)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(*args)
+        for result, expected in zip(actual, fn(*args)):
+            self.assertIs(type(result), Child)
+            self.assertEqual(list(result.items()), list(expected.items()))
+
+    def test_ordered_union_setitem(self):
+        class Child(OrderedDict):
+            def update(self, *args, **kwargs):
+                raise AssertionError("unexpected update")
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value + 10)
+
+        def fn(x, d):
+            return x + (d | builtins.frozendict(a=1))["a"]
+
+        args = torch.ones(1), Child()
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(*args), fn(*args)
+        )
+
+    def test_instance_dict_comparison_order(self):
+        class Value:
+            def __eq__(self, other):
+                self.owner.b = 2
+                return True
+
+        def fn(x, obj):
+            obj.b = 0
+            return x + (obj.__dict__ == builtins.frozendict(a=1, b=2))
+
+        class C:
+            pass
+
+        obj = C()
+        obj.a = Value()
+        obj.a.owner = obj
+        result = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1), obj)
+        self.assertEqual(result, torch.full((1,), 2.0))
+        self.assertEqual(obj.b, 2)
+
+    @parametrize("operation", [lambda d: d | [], lambda d: d < {}])
+    def test_operator_errors(self, operation):
+        def fn(x):
+            try:
+                operation(builtins.frozendict(a=[]))
+            except TypeError:
+                return x + 1
+            return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_empty_instance_dict_guard(self):
+        class C:
+            pass
+
+        def fn(x, obj):
+            frozen = builtins.frozendict()
+            return x + (obj.__dict__ == frozen), frozen == obj.__dict__
+
+        x, obj = torch.ones(1), C()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, obj), fn(x, obj))
+        obj.a = 1
+        self.assertEqual(compiled(x, obj), fn(x, obj))
+
+    def test_instance_dict_equality(self):
+        class C:
+            pass
+
+        def fn(x, obj):
+            fresh = C()
+            empty = fresh.__dict__ == builtins.frozendict()
+            fresh.a = 1
+            frozen = builtins.frozendict(a=1)
+            return x + empty, fresh.__dict__ == frozen, obj.__dict__ == frozen
+
+        x, obj = torch.ones(1), C()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for value in (1, 2):
+            obj.a = value
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+
+    def test_defaultdict_union_bypasses_update_override(self):
+        class Mapping(defaultdict):
+            def update(self, *args, **kwargs):
+                raise RuntimeError("union must not call update override")
+
+        def fn(x):
+            return Mapping(int, a=x) | builtins.frozendict(b=x + 1)
+
+        x = torch.randn(3)
+        expected = fn(x)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), Mapping)
+        self.assertIs(result.default_factory, int)
+        self.assertEqual(result, expected)
+
+    def test_copy_identity(self):
+        def fn(x):
+            mapping = builtins.frozendict(a=x)
+            return x + 1, mapping, mapping.copy()
+
+        _, mapping, copied = torch.compile(fn, backend="eager", fullgraph=True)(
+            torch.ones(1)
+        )
+        self.assertIs(mapping, copied)
+
+    def test_union_and_rebinding(self):
+        def fn(x):
+            left = builtins.frozendict(b=x, a=x + 1)
+            right = {"a": x + 2, "c": x + 3}
+            alias = left
+            left |= right
+            return (
+                left,
+                right | alias,
+                alias,
+                alias | {},
+                builtins.frozendict() | alias,
+                dict.__ror__({}, alias),
+            )
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertIs(type(result[0]), builtins.frozendict)
+        self.assertIs(type(result[1]), dict)
+        self.assertEqual(list(result[0]), ["b", "a", "c"])
+        self.assertIs(result[2], result[3])
+        self.assertIs(result[2], result[4])
+        self.assertIsNot(result[0], result[2])
+        self.assertIs(type(result[5]), builtins.frozendict)
+        self.assertIsNot(result[5], result[2])
+
+    def test_union_preserves_key_comparisons(self):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return self.calls > 1
+
+        def fn(x):
+            first, second = Key(), Key()
+            mapping = builtins.frozendict([(first, x), (second, x + 1)])
+            mapping = mapping | {"tail": x}
+            return x + len(mapping), first.calls
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x + 3, 1))
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("action", ["clear", "update", "delete"])
+    def test_equality_mutates_left(self, action):
+        class Value:
+            def __init__(self, owner):
+                self.owner = owner
+
+            def __eq__(self, other):
+                if action == "clear":
+                    self.owner.clear()
+                elif action == "update":
+                    self.owner["b"] = 2
+                else:
+                    del self.owner["b"]
+                return True
+
+        def fn(x):
+            left = {}
+            left["a"] = Value(left)
+            left["b"] = 0
+            equal = left == builtins.frozendict(a=1, b=2)
+            return x + equal, len(left)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=action != "delete")
+        self.assertEqual(compiled(x), fn(x))
+
+    def test_equality_and_reflection(self):
+        class Reflected:
+            def __eq__(self, other):
+                return len(other) == 2
+
+        def fn(x):
+            mapping = builtins.frozendict(a=x, b=1)
+            same = {"b": 1, "a": x}
+            return (
+                x + (mapping == same),
+                same == mapping,
+                mapping != {"a": x},
+                mapping == Reflected(),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("dict_side", [None, "left", "right"])
+    @parametrize("change_hash", [False, True])
+    def test_equality_preserves_stored_key_hashes(self, dict_side, change_hash):
+        class Key:
+            def __init__(self):
+                self.value = 1
+                self.calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                return self.value
+
+        def fn(x):
+            key = Key()
+            left = {key: 1} if dict_side == "left" else builtins.frozendict([(key, 1)])
+            right = (
+                {key: 1} if dict_side == "right" else builtins.frozendict([(key, 1)])
+            )
+            before = key.calls
+            if change_hash:
+                key.value = 2
+            equal, unequal = left == right, left != right
+            return x + 1, equal, unequal, key.calls - before
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(result[1:], (True, False, 0))
+
+    @parametrize("dict_side", [None, "left", "right"])
+    def test_equality_looks_up_each_key_once(self, dict_side):
+        class Key:
+            def __init__(self):
+                self.calls = 0
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                self.calls += 1
+                return True
+
+        def fn(x):
+            first, second = Key(), Key()
+            left = (
+                {first: 1} if dict_side == "left" else builtins.frozendict([(first, 1)])
+            )
+            right = (
+                {second: 1}
+                if dict_side == "right"
+                else builtins.frozendict([(second, 1)])
+            )
+            equal, unequal = left == right, left != right
+            return x + 1, equal, unequal, first.calls + second.calls
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(result[1:], (True, False, 2))
 
 
 if __name__ == "__main__":

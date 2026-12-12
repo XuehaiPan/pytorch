@@ -72,6 +72,7 @@ from ..utils import (
     istype,
     lazily_unpack,
     set_example_value,
+    specialize_symnode,
     tracked_repr,
     unpack_iterable,
 )
@@ -100,8 +101,11 @@ from .object_protocol import (
     generic_str,
     mro_attr_source,
     mro_lookup,
+    pyanydict_check,
+    pyanydict_checkexact,
     pydict_check,
     pyfrozendict_check,
+    pyfrozendict_checkexact,
     pysequence_contains,
     repr_guard,
     type_is_immutable,
@@ -1333,6 +1337,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Objects/dictobject.c#L4643-L4658
+        if isinstance(other, FrozenDictVariable):
+            return FrozenDictVariable.nb_or_impl(
+                other, tx, self, not reverse, allow_identity_shortcut=False
+            )
         self_, other_ = (other, self) if reverse else (self, other)
         if pydict_check(self_) and pydict_check(other_):
             # dict.__or__ copies and merges via internal helpers, bypassing a
@@ -1453,6 +1461,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         if op not in ("__eq__", "__ne__"):
             return ConstantVariable.create(NotImplemented)
+        if isinstance(other, FrozenDictVariable):
+            return FrozenDictVariable.tp_richcompare_impl(self, tx, other, op)
         # Unwrap UserDefinedDictVariable to its base ConstDictVariable.
         # This is correct because CPython's dict_equal operates on the
         # internal C struct directly (ma_used, dk_entries, _Py_dict_lookup)
@@ -1739,21 +1749,23 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # OrderedDict.__or__/__ror__ preserve the OrderedDict type, unlike
         # dict.__or__ which returns a plain dict for a subclass operand.
         # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
-        if not issubclass(other.python_type(), dict):
+        if not pyanydict_check(other):
             return ConstantVariable.create(NotImplemented)
-        # Merge via the internal helper, bypassing a subclass's overridden
-        # copy/update while preserving the OrderedDict subclass type.
-        if reverse:
-            new = cast(
-                ConstDictVariable,
-                VariableTracker.build(tx, self.python_type()).call_function(
-                    tx, [other], {}
-                ),
+        # odict_or calls the receiver's constructor and bypasses its update override.
+        left, right = (other, self) if reverse else (self, other)
+        cls = VariableTracker.build(tx, type).call_function(tx, [self], {})
+        new = cls.call_function(tx, [left], {})
+        if not isinstance(new, ConstDictVariable):
+            raise_observed_exception(
+                SystemError, tx, args=["bad argument to internal function"]
             )
-            ConstDictVariable.dict_update(new, tx, [self], {})
+        if isinstance(new, variables.UserDefinedDictVariable):
+            # odict_update bypasses update(), but writes through PyObject_SetItem.
+            keys = generic_getattr(tx, right, "keys").call_function(tx, [], {})
+            for key in lazily_unpack(tx, keys):
+                generic_setitem(tx, new, key, generic_getitem(tx, right, key))
         else:
-            new = cast(ConstDictVariable, ConstDictVariable.dict_copy(self, tx, [], {}))
-            ConstDictVariable.dict_update(new, tx, [other], {})
+            ConstDictVariable.dict_update(new, tx, [right], {})
         return new
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -2273,6 +2285,78 @@ class FrozenDictVariable(VariableTracker):
     ) -> VariableTracker:
         return DictKeysVariable.create(self).dict_view_reversed(tx, args, kwargs)
 
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # CPython's `frozendict_repr` wraps `anydict_repr_impl`, including cycles.
+        name = self.python_type_name()
+        if not self.items:
+            return VariableTracker.build(tx, f"{name}()")
+        with repr_guard(self) as recursive:
+            if recursive:
+                return VariableTracker.build(tx, f"{name}({{...}})")
+            items = [
+                ": ".join((tracked_repr(tx, key.vt), tracked_repr(tx, value)))
+                for key, value in self.items.items()
+            ]
+        return VariableTracker.build(tx, name + "({" + ", ".join(items) + "})")
+
+    def tp_richcompare_impl(
+        self: "ConstDictVariable | FrozenDictVariable",
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        op: str,
+    ) -> VariableTracker:
+        if op not in ("__eq__", "__ne__") or not isinstance(
+            other, (ConstDictVariable, FrozenDictVariable)
+        ):
+            return ConstantVariable.create(NotImplemented)
+        for mapping in (self, other):
+            if isinstance(mapping, NNModuleHooksDictVariable):
+                mapping.guard_frozen_operand(tx)
+            elif isinstance(mapping, ConstDictVariable):
+                if isinstance(mapping, DunderDictVariable):
+                    # Equality observes the starting keys even if no value is read.
+                    ConstDictVariable.install_dict_keys_match_guard(mapping)
+                mapping.install_dict_order_guard(tx)
+        if len(self.items) != len(other.items):
+            return ConstantVariable.create(op == "__ne__")
+        # dict_equal_lock_held reads live entries. A callback can replace a
+        # later value or clear the table, ending the scan immediately.
+        items = self.items
+        entries = iter(
+            items.items()
+            if isinstance(items, SideEffectsProxyDict)
+            else dict.items(items)
+        )
+        while self.items:
+            try:
+                key, value = next(entries)
+            except StopIteration:
+                break
+            except RuntimeError:
+                unimplemented(
+                    gb_type="Dictionary keys changed during frozendict comparison",
+                    context="dict_equal_lock_held",
+                    explanation="Dynamo cannot track the position of the next entry after a comparison changes the dictionary's keys.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            candidate = other.items.get(key)
+            if candidate is None or isinstance(candidate, variables.DeletedVariable):
+                return ConstantVariable.create(op == "__ne__")
+            equal = generic_richcompare_bool(
+                tx, value.realize(), candidate.realize(), "__eq__"
+            )
+            if not specialize_symnode(generic_is_true(tx, equal)).as_python_constant():
+                return ConstantVariable.create(op == "__ne__")
+        return ConstantVariable.create(op == "__eq__")
+
+    def frozen_copy(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return self
+
     def frozen_deferred_operator(
         self: VariableTracker,
         tx: "InstructionTranslatorBase",
@@ -2287,7 +2371,7 @@ class FrozenDictVariable(VariableTracker):
         )
 
     tp_methods = {
-        "copy": Method(frozen_deferred_operator),
+        "copy": Method(frozen_copy),
         "fromkeys": Method(frozen_deferred_operator),
         "get": Method(ConstDictVariable.dict_get),
         "keys": Method(frozen_keys),
@@ -2296,10 +2380,56 @@ class FrozenDictVariable(VariableTracker):
         "__reversed__": Method(frozen_reversed),
     }
 
-    tp_repr_impl = frozen_deferred_operator
     tp_hash_impl = frozen_deferred_operator
-    tp_richcompare_impl = frozen_deferred_operator
-    nb_or_impl = frozen_deferred_operator
+
+    def nb_or_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        reverse: bool = False,
+        *,
+        allow_identity_shortcut: bool = True,
+    ) -> VariableTracker:
+        if not pyanydict_check(other):
+            return ConstantVariable.create(NotImplemented)
+        if not all(
+            isinstance(mapping, (ConstDictVariable, FrozenDictVariable))
+            for mapping in (self, other)
+        ):
+            unimplemented(
+                gb_type="Unsupported dictionary union storage",
+                context=f"{type(self)}, {type(other)}",
+                explanation="Dynamo cannot access this dictionary's stored keys and values.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        left, right = (other, self) if reverse else (self, other)
+        for mapping in (left, right):
+            if isinstance(mapping, NNModuleHooksDictVariable):
+                mapping.guard_frozen_operand(tx)
+            elif isinstance(mapping, ConstDictVariable):
+                mapping.install_dict_order_guard(tx)
+        # Only frozendict_or has identity shortcuts; _PyDict_Or always copies.
+        if allow_identity_shortcut and pyfrozendict_checkexact(left):
+            if not left.items and pyfrozendict_checkexact(right):
+                return right
+            if not right.items and (
+                pyanydict_checkexact(right)
+                or (
+                    isinstance(right, NNModuleHooksDictVariable)
+                    and right.source
+                    and type(tx.output.resolve_source_value(right.source)) is dict
+                )
+            ):
+                return left
+        storage = VariableTracker.build(tx, {})
+        if not isinstance(storage, ConstDictVariable):
+            raise AssertionError("expected dictionary storage")
+        if left.items:
+            storage.dict_update(tx, [left], {}, is_copy=True)
+        storage.dict_update(tx, [right], {})
+        if pyfrozendict_check(left):
+            return FrozenDictVariable.create(storage)
+        return storage
 
 
 class MappingProxyVariable(VariableTracker):  # noqa: RVT001
@@ -3080,13 +3210,12 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
     def __iter__(self) -> Iterator[HashableTracker]:
         Hasher = HashableTracker
         d = self.side_effects_table()
+        # Replacements retain their positions. Only newly added fields go last.
+        for k in self.item_dict:
+            if not isinstance(d.get(k), variables.DeletedVariable):
+                yield Hasher(ConstantVariable.create(k))
         for k, v in d.items():
-            if isinstance(v, variables.DeletedVariable):
-                continue
-            yield Hasher(ConstantVariable.create(k))
-
-        for k, v in self.item_dict.items():
-            if k not in d:
+            if k not in self.item_dict and not isinstance(v, variables.DeletedVariable):
                 yield Hasher(ConstantVariable.create(k))
 
 

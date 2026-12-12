@@ -4429,6 +4429,16 @@
       ]
     }
   ],
+  "GB9294": [
+    {
+      "Gb_type": "Dictionary keys changed during frozendict comparison",
+      "Context": "dict_equal_lock_held",
+      "Explanation": "Dynamo cannot track the position of the next entry after a comparison changes the dictionary's keys.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB2098": [
     {
       "Gb_type": "Namedtuple with instance storage in frozendict graph argument",
@@ -5319,6 +5329,16 @@
       "Explanation": "Expected kwargs: 'repeat', but got {','.join(set(kwargs.keys()) - {'repeat'})}",
       "Hints": [
         "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
+  "GB1778": [
+    {
+      "Gb_type": "Unsupported dictionary union storage",
+      "Context": "{type(self)}, {type(other)}",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
