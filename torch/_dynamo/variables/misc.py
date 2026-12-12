@@ -91,7 +91,7 @@ from .functions import (
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import mro_attr_source, mro_lookup, python_constant_repr_impl
 from .user_defined import (
     call_random_fn,
     is_standard_setattr,
@@ -1735,14 +1735,37 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
         except (AsPythonConstantNotImplementedError, AttributeError):
             return types.MethodType
 
+    def _container_method(self) -> "variables.BoundBuiltinMethodVariable | None":
+        if variables.BoundBuiltinMethodVariable.is_container_receiver(self.obj):
+            descriptor = mro_lookup(self.obj.python_type(), self.method_name)
+            if isinstance(descriptor, types.MethodDescriptorType):
+                return variables.BoundBuiltinMethodVariable(descriptor, self.obj)
+        return None
+
+    def is_python_constant(self) -> bool:
+        # Rebuilding the container would bind the method to a fresh receiver.
+        return self._container_method() is None and super().is_python_constant()
+
     def as_python_constant(self) -> Any:
         return getattr(self.obj.as_python_constant(), self.method_name)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        if (method := self._container_method()) is not None:
+            return method.tp_hash_impl(tx)
         try:
             return hash(self.as_python_constant()), False
         except AsPythonConstantNotImplementedError:
             return id(self), True
+
+    def tp_richcompare_impl(self, tx, other, op):
+        if (
+            op in ("__eq__", "__ne__")
+            and (method := self._container_method()) is not None
+        ):
+            if isinstance(other, CallMethodVariable):
+                other = other._container_method()
+            return method.tp_richcompare_impl(tx, other, op)
+        return super().tp_richcompare_impl(tx, other, op)
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str

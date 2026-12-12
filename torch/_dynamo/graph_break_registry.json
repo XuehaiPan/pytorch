@@ -62,6 +62,16 @@
       ]
     }
   ],
+  "GB1675": [
+    {
+      "Gb_type": "Sourced tuple with user-defined hashes",
+      "Context": "tuple.__hash__",
+      "Explanation": "The cached hash of a tuple can skip callbacks when rehashing its members.",
+      "Hints": [
+        "Construct the tuple inside the compiled region."
+      ]
+    }
+  ],
   "GB4774": [
     {
       "Gb_type": "torch.map: f mutates pos_args",
@@ -1339,6 +1349,56 @@
       "Explanation": "Dynamo leaves writes to bytearrays with a source to eager to preserve shared buffers and resize errors.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB6476": [
+    {
+      "Gb_type": "Preexisting frozendict key with user-defined hash",
+      "Context": "type(key).__name__",
+      "Explanation": "Dynamo cannot recover the stored key hash without calling a potentially changed or side-effecting hash function.",
+      "Hints": [
+        "Construct the frozendict inside the compiled function."
+      ]
+    }
+  ],
+  "GB2932": [
+    {
+      "Gb_type": "frozendict subclass allocation",
+      "Context": "frozendict.__new__",
+      "Explanation": "Dynamo does not yet support allocating frozendict subclasses.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2844": [
+    {
+      "Gb_type": "frozendict subclass methods",
+      "Context": "str(type(args[0]))",
+      "Explanation": "Dynamo cannot access this dictionary's stored keys and values.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5513": [
+    {
+      "Gb_type": "frozendict operators",
+      "Context": "frozendict",
+      "Explanation": "Dynamo does not yet support these frozendict operators.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB8479": [
+    {
+      "Gb_type": "Reconstructing frozendict with user-defined hashes",
+      "Context": "self.python_type_name()",
+      "Explanation": "Reconstruction cannot preserve stored key hashes or a cached container hash involving user-defined hash functions.",
+      "Hints": [
+        "Keep this frozendict inside the compiled region."
       ]
     }
   ],

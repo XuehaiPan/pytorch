@@ -23,7 +23,7 @@ import types
 import typing
 import xml.parsers.expat  # noqa: F401  # imported for the _LIBRARY_NAMES rows
 import zipfile
-from unittest import mock
+from unittest import mock, skipUnless
 
 import torch
 import torch._dynamo._capture_patches as capture_patches
@@ -282,6 +282,23 @@ _RISKY_DROP_CASES = {
 
 
 class TestPrecompilePackage(torch._inductor.test_case.TestCase):
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    @torch._dynamo.config.patch(caching_precompile=False)
+    def test_frozen_method_receiver_package(self):
+        def fn(x, left, right):
+            mapping = builtins.frozendict(((left.get, 1), (right.get, 2)))
+            return x + len(mapping)
+
+        x = torch.ones(1)
+        args = (x, collections.Counter(), collections.Counter())
+        compiled = _aot_compile(fn, *args, guard_filter_fn=lambda gs: [True] * len(gs))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        left, right = collections.Counter(), collections.Counter()
+        self.assertEqual(loaded(x, left, right), fn(x, left, right))
+        self.assertTrue(loaded.guard_check(x, left, right))
+        self.assertFalse(loaded.guard_check(x, left, left))
+
     @parametrize("caching_precompile", (False, True))
     @parametrize("descriptor_kind", ("method", "classmethod"))
     def test_raw_descriptor_guard_survives_serialization(

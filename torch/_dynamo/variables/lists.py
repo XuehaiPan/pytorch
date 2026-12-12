@@ -2094,6 +2094,17 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
 
+        if (
+            torch._has_frozendict
+            and self.source
+            and variables.FrozenDictVariable._has_user_hash(self.items)
+        ):
+            unimplemented(
+                gb_type="Sourced tuple with user-defined hashes",
+                context="tuple.__hash__",
+                explanation="The cached hash of a tuple can skip callbacks when rehashing its members.",
+                hints=["Construct the tuple inside the compiled region."],
+            )
         is_fake = False
         raw_hashes = []
         for item in self.items:

@@ -7,6 +7,8 @@ import inspect
 import operator
 from typing import Any, TYPE_CHECKING
 
+import torch
+
 from .. import config
 from ..utils import is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
@@ -346,12 +348,16 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
         # This is used by the is_hashable() function in hashable.py as a fast
         # path for unrealized LazyVTs.
         def _helper(value: object) -> bool:
-            # TODO: Add support for more types
-            return (
-                inspect.isbuiltin(value)
-                or issubclass(type(value), type)
-                or is_function_or_wrapper(value)
-            )
+            # A supplied method can alias a method bound during tracing.
+            # Realize its receiver before hashing so both enter alias guards.
+            if inspect.isbuiltin(value):
+                return not issubclass(
+                    type(value.__self__), (list, tuple, range, dict, set, frozenset)
+                ) and not (
+                    torch._has_frozendict
+                    and issubclass(type(value.__self__), torch._frozendict)
+                )
+            return issubclass(type(value), type) or is_function_or_wrapper(value)
 
         if self.is_realized():
             raise AssertionError(

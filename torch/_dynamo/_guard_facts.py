@@ -251,6 +251,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "DICT_CONTAINS",
         "DICT_KEYS_MATCH",
         "DICT_NOT_CONTAINS",
+        "DISTINCT_INPUT",
         "DUPLICATE_INPUT",
         "EMPTY_NN_MODULE_HOOKS_DICT",
         "EQUALS_MATCH",

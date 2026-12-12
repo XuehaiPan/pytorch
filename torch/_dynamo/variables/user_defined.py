@@ -75,6 +75,7 @@ from ..source import (
     GetItemSource,
     is_constant_source,
     RandomValueSource,
+    TypeDictSource,
     TypeMROSource,
     TypeSource,
     UnspecializedParamBufferSource,
@@ -152,6 +153,7 @@ from .object_protocol import (
     mro_attr_source,
     mro_lookup,
     pydict_check,
+    pyfrozendict_check,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -764,6 +766,38 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if name in namespace:
                 return None
         return None
+
+    def pending_mro_value(
+        self, tx: "InstructionTranslatorBase", owner: VariableTracker, name: str
+    ) -> object:
+        """Read a pending class slot, including an inherited slot exposed by deletion."""
+        effects = tx.output.side_effects
+        value = effects.load_attr(owner, name, deleted_ok=True)
+        if not isinstance(value, variables.DeletedVariable):
+            return value.get_real_python_backed_value()
+        for index, (base, namespace) in enumerate(iter_mro_static_dicts(self.value)):
+            if base in effects and effects.has_pending_mutation_of_attr(
+                effects[base], name
+            ):
+                value = effects.load_attr(effects[base], name, deleted_ok=True)
+                if isinstance(value, variables.DeletedVariable):
+                    continue
+                return value.get_real_python_backed_value()
+            if self.source and not is_constant_source(self.source):
+                raw = TypeDictSource(GetItemSource(TypeMROSource(self.source), index))
+                if name in namespace:
+                    install_guard(
+                        DictGetItemSource(raw, name).make_guard(GuardBuilder.ID_MATCH)
+                    )
+                else:
+                    install_guard(
+                        raw.make_guard(
+                            functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
+                        )
+                    )
+            if name in namespace:
+                return namespace[name]
+        return NO_SUCH_SUBOBJ
 
     def getattr_needs_tracing(self, tx: "InstructionTranslatorBase", name: str) -> bool:
         """Whether a real ``getattr`` cannot stand in for tracing the lookup.
@@ -5606,6 +5640,10 @@ class DefaultDictVariable(ConstDictVariable):
         if not isinstance(self_, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
+        if pyfrozendict_check(other_):
+            return variables.FrozenDictVariable.frozen_deferred_operator(
+                other_, tx, [], {}
+            )
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
 

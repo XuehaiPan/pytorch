@@ -354,6 +354,30 @@ class CellContentsSource(AttrSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class BuiltinMemberSource(ChainedSource):
+    """An explicit builtin field read, bypassing subclass attribute hooks."""
+
+    owner: type
+    member: str
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", self.owner.__name__)
+        codegen.append_output(codegen.create_load_attr("__dict__"))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.append_output(create_binary_subscr())
+        codegen.load_method("__get__")
+        codegen(self.base)
+        codegen.call_method(1)
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return (
+            f"__import__('builtins').{self.owner.__name__}.__dict__"
+            f"[{self.member!r}].__get__({{0}})"
+        )
+
+
+@dataclass_with_cached_hash(frozen=True)
 class GenericAttrSource(ChainedSource):
     member: str
 
@@ -1306,6 +1330,40 @@ class ConstantSource(Source):
 
     def make_guard(self, fn: Any) -> Any:
         raise NotImplementedError
+
+
+@dataclass_with_cached_hash(frozen=True)
+class FrozenDictItemsSource(ChainedSource):
+    @property
+    def _name_template(self) -> str:
+        return "___frozendict_items({0})"
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "frozendict_items")
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    def get_value(
+        self,
+        globals: dict[str, Any],
+        locals: dict[str, Any],
+        cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
+    ) -> Any:
+        if self in cache:
+            return cache[self]
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        try:
+            value = utils.frozendict_items(base_value)
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
+        cache[self] = value
+        return value
 
 
 @dataclass_with_cached_hash(frozen=True)

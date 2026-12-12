@@ -1416,6 +1416,7 @@ def _unpack_fast_types() -> tuple[type, ...]:
         variables.ListVariable,
         variables.MappingProxyVariable,
         variables.NNModuleHooksDictVariable,
+        variables.NNModuleHooksOrderedDictVariable,
         variables.NumpyNdarrayVariable,
         variables.OrderedDictVariable,
         variables.OrderedSetVariable,
@@ -3632,6 +3633,12 @@ def iter_contains(
     if found is None:
         found = ConstantVariable.create(False)
     return found
+
+
+def frozendict_items(value: Any) -> list[tuple[Any, Any]]:
+    if torch._has_frozendict:
+        return list(torch._frozendict.items(value))
+    raise AssertionError("frozendict is unavailable")
 
 
 def key_is_id(

@@ -1636,7 +1636,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import _dict_input_snapshot
+        from .builder import _build_dict_items, _dict_items_and_order
 
         if (
             tx.output.side_effects.is_attribute_mutation(self)
@@ -1714,22 +1714,22 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             def build_key_value(
                 i: int, k: Any, v: Any
             ) -> tuple[VariableTracker, VariableTracker]:
-                # Make key sourceless to avoid any guard on it
-                key = VariableTracker.build(tx, k)
-
-                # Instead of using dict[key] to access the value, use a dict[dict.keys()[index]] to access the
-                # value. This removes the reliance on the actual key value.
+                # Keep the position for consumers that expose the ID, without
+                # specializing ordinary module calls on the hook registration.
                 source_key = ConstDictKeySource(hooks_dict_source, i)
+                key = VariableTracker.build(tx, k).clone(source=source_key)
                 source_value = DictGetItemSource(hooks_dict_source, source_key)
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
 
-            result = dict(
-                build_key_value(i, k, v) for i, k, v in _dict_input_snapshot(hooks_dict)
+            snapshot, reordered = _dict_items_and_order(hooks_dict, hooks_dict_source)
+            result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
+            tracker = (
+                variables.NNModuleHooksOrderedDictVariable
+                if isinstance(hooks_dict, collections.OrderedDict)
+                else variables.NNModuleHooksDictVariable
             )
-
-            # noqa: RVT001
-            return variables.NNModuleHooksDictVariable(result, source=hooks_dict_source)
+            return tracker(result, source=hooks_dict_source)
         return super().tp_getattro_impl(tx, name)
 
     def manually_trace_nn_module_getattr(

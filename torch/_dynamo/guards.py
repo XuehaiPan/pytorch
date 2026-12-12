@@ -166,6 +166,7 @@ from .eval_frame import set_guard_error_hook
 from .source import (
     AttrProxySource,
     AttrSource,
+    BuiltinMemberSource,
     CallFunctionNoArgsSource,
     CallMethodItemSource,
     CellContentsSource,
@@ -183,6 +184,7 @@ from .source import (
     DynamicScalarSource,
     FlattenScriptObjectSource,
     FloatTensorSource,
+    FrozenDictItemsSource,
     FSDPNNModuleSource,
     FunctoolsPartialStateSource,
     GenericAttrSource,
@@ -231,6 +233,7 @@ from .utils import (
     dataclass_fields,
     dict_keys,
     enumerate_items_with_dict_position,
+    frozendict_items,
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
@@ -496,6 +499,7 @@ def _get_closure_vars() -> dict[str, object]:
             "utils_device": torch.utils._device,
             "device": torch.device,
             "___from_numpy": from_numpy,
+            "___frozendict_items": frozendict_items,
             "___unwrap_async_collective_tensor": unwrap_async_collective_tensor,
             "___as_tensor": torch._as_tensor_fullprec,
             "torch": torch,
@@ -933,6 +937,7 @@ class GuardBuilder(GuardBuilderBase):
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
+        self.distinct_inputs: dict[str, None] = {}
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
         )
@@ -1374,6 +1379,15 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
+        elif istype(source, BuiltinMemberSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=source.owner.__dict__[source.member].__get__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, GenericAttrSource):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
@@ -1540,6 +1554,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, FrozenDictItemsSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=frozendict_items,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, NumpyTensorSource):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
@@ -1956,7 +1979,9 @@ class GuardBuilder(GuardBuilderBase):
         value = self.get(guard)
         t = maybe_get_fake_pytype(value) or type(value)
 
-        if t.__qualname__ != t.__name__:
+        # Diagnostics must not run user metaclass attribute hooks.
+        qualname = str.__str__(type.__dict__["__qualname__"].__get__(t))
+        if qualname != str.__str__(type.__dict__["__name__"].__get__(t)):
             # A local-scope type cannot be serialized; serialize_guards raises
             # for it, naming this type rather than re-reading the value.
             guard._unserializable = t
@@ -1968,9 +1993,7 @@ class GuardBuilder(GuardBuilderBase):
 
         self.get_guard_manager(guard).add_type_match_guard(
             obj_id,
-            get_verbose_code_parts(
-                code, guard, recompile_hint=f"type {t.__qualname__}"
-            ),
+            get_verbose_code_parts(code, guard, recompile_hint=f"type {qualname}"),
             guard.user_stack,
         )
 
@@ -2520,7 +2543,13 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: constants_identical(value, metadata),
     )
-    def EQUALS_MATCH(self, guard: Guard, recompile_hint: str | None = None) -> None:
+    def EQUALS_MATCH(
+        self,
+        guard: Guard,
+        recompile_hint: str | None = None,
+        *,
+        literal_set: bool = False,
+    ) -> None:
         ref = self.arg_ref(guard)
         val = self.get(guard)
         # See Note [Reconstructing a function a guard is rooted at] in
@@ -2634,6 +2663,20 @@ class GuardBuilder(GuardBuilderBase):
                 f"{part} (HINT: {recompile_hint})" for part in verbose_code_parts
             ]
 
+        if literal_set:
+            from .variables.constant import ConstantVariable
+
+            # Set equality ignores iteration order. Check the members first so a
+            # replacement cannot run arbitrary __eq__ during guard evaluation.
+            self.get_guard_manager(guard).add_lambda_guard(
+                lambda obj: type(obj) is frozenset
+                and ConstantVariable.is_literal(obj)
+                and obj == val,
+                verbose_code_parts,
+                guard.user_stack,
+            )
+            self._set_guard_export_info(guard, code)
+            return
         self.get_guard_manager(guard).add_equals_match_guard(
             val, verbose_code_parts, guard.user_stack
         )
@@ -3027,6 +3070,13 @@ class GuardBuilder(GuardBuilderBase):
     # Multi-source guard (two inputs aliasing) — not expressible as a
     # single source → value check.
     # TODO(voz): Deduplicate w/ AOTAutograd dupe input guards
+    @skip_guard_check_spec
+    def DISTINCT_INPUT(self, guard: Guard) -> None:
+        # A canonical input tracker represents one identity. Duplicate inputs
+        # already share a tracker and have a separate DUPLICATE_INPUT guard.
+        if not is_from_skip_guard_source(guard.originating_source):
+            self.distinct_inputs[self.arg_ref(guard)] = None
+
     @skip_guard_check_spec
     def DUPLICATE_INPUT(self, guard: Guard, source_b: Source) -> None:
         if is_from_skip_guard_source(
@@ -5722,10 +5772,11 @@ class CheckFunctionManager:
         # This repeats the access in Python—adding a bit of work—but the
         # overhead is outweighed by the gains from enabling recursive-dict guard
         # optimization.
-        if (
-            config.use_lamba_guard_for_object_aliasing
-            and builder.object_aliasing_guard_codes
-        ):
+        if len(builder.distinct_inputs) > 1:
+            refs = ", ".join(f"id({name})" for name in builder.distinct_inputs)
+            code = f"len({{{refs}}}) == {len(builder.distinct_inputs)}"
+            builder.object_aliasing_guard_codes.append((code, code))
+        if builder.object_aliasing_guard_codes:
             aliasing_code_parts, aliasing_verbose_code_parts = map(
                 list, zip(*builder.object_aliasing_guard_codes)
             )

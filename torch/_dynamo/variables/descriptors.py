@@ -28,7 +28,7 @@ from ..exc import (
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, TypeMROSource, TypeSource
+from ..source import AttrSource, is_constant_source, TypeMROSource, TypeSource
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
     _compute_slotdefs,
@@ -658,13 +658,57 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             kwargs={"name": ConstantVariable.create(name), "obj": self},
         )
 
+    def _is_container_method(self) -> bool:
+        return isinstance(
+            self.descriptor, types.MethodDescriptorType
+        ) and self.is_container_receiver(self.obj)
+
+    def _container_receiver(self, tx: "InstructionTranslatorBase") -> object:
+        receiver = self.obj.realize()
+        source = receiver.source
+        if not source or is_constant_source(source):
+            return receiver
+        # Immutable inputs need not share a tracker, even when they alias.
+        guard = (
+            GuardBuilder.ID_MATCH
+            if isinstance(
+                receiver,
+                (
+                    variables.TupleVariable,
+                    variables.RangeVariable,
+                    variables.FrozensetVariable,
+                ),
+            )
+            else GuardBuilder.DISTINCT_INPUT
+        )
+        install_guard(source.make_guard(guard))
+        return tx.output.resolve_source_value(source)
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        # meth_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/methodobject.c#L319
-        # It hashes m_self by identity, so only a guarded runtime method has a
-        # real hash; a method bound during tracing gets a compile-time-only one.
+        # A descriptor bound during tracing must hash like a supplied method on
+        # the same receiver. Its identity-derived hash must stay internal.
+        if self._is_container_method():
+            receiver = self._container_receiver(tx)
+            if self.value is None:
+                if isinstance(receiver, VariableTracker):
+                    return id(receiver), True
+                return hash(_bind_builtin_method(self.descriptor, receiver)), True
         if self.value is not None:
             return hash(self.value), False
         return id(self), True
+
+    @staticmethod
+    def is_container_receiver(obj: VariableTracker) -> bool:
+        return isinstance(
+            obj,
+            (
+                variables.BaseListVariable,
+                variables.ConstDictVariable,
+                variables.FrozenDictVariable,
+                variables.SetVariable,
+                variables.FrozensetVariable,
+            ),
+        )
 
     def tp_richcompare_impl(self, tx, other, op):
         # meth_richcompare: equal iff both are builtin methods with the same
@@ -681,12 +725,12 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
 
         from .object_protocol import vt_identity_compare
 
-        same_self = vt_identity_compare(self.obj.realize(), other.obj.realize())
-        eq = None
-        if same_self is not None:
-            eq = same_self.as_python_constant() and _same_c_function(
-                self.descriptor, other.descriptor
-            )
+        if self._is_container_method() and other._is_container_method():
+            same = self._container_receiver(tx) is other._container_receiver(tx)
+        else:
+            same_self = vt_identity_compare(self.obj.realize(), other.obj.realize())
+            same = same_self.as_python_constant() if same_self is not None else None
+        eq = same and _same_c_function(self.descriptor, other.descriptor)
         if eq is None:
             unimplemented(
                 gb_type="builtin method comparison with undecidable identity",

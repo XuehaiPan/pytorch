@@ -132,6 +132,15 @@ class HashableTracker:
         self.vt = vt
 
     @classmethod
+    def from_stored_hash(
+        cls, vt: VariableTracker, stored_hash: int
+    ) -> "HashableTracker":
+        key = cls.__new__(cls)
+        key.vt = vt
+        key._hash, key._hash_is_identity = stored_hash, False
+        return key
+
+    @classmethod
     def _maybe_constant_torch_size(cls, vt: VariableTracker) -> object:
         from .lists import SizeVariable
         from .tensor import TensorVariable

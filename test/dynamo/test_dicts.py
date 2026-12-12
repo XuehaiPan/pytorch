@@ -74,6 +74,27 @@ class FakeMapping:
 
 
 class DictTests(torch._dynamo.test_case.TestCase):
+    @parametrize("receiver", [(), (1,), range(5)])
+    def test_aliased_method_receiver(self, receiver):
+        def fn(x, a, b):
+            return x + len({a.index: 1, b.index: 2})
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, receiver, receiver),
+            x + 1,
+        )
+
+    def test_container_method_descriptor_equality(self):
+        def fn(x, d, bound):
+            return x + (d.items == dict.items.__get__(d)), d.items != bound
+
+        d = OrderedDict(a=1)
+        args = torch.ones(1), d, dict.items.__get__(d)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(*args), fn(*args)
+        )
+
     def test_keyword_expansion_preserves_mapping_protocol(self):
         class Mapping(dict):
             def __iter__(self):
