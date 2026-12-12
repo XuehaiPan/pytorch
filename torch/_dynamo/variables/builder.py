@@ -158,6 +158,7 @@ from ..source import (
     Source,
     SubclassAttrListSource,
     TupleIteratorGetItemSource,
+    TupleStorageItemSource,
     TypeDictSource,
     TypeMROSource,
     UnspecializedBuiltinNNModuleSource,
@@ -198,7 +199,6 @@ from ..utils import (
     list_reverseiterator,
     list_reverseiterator_backing_list,
     list_reverseiterator_len,
-    namedtuple_fields,
     odict_values,
     proxy_args_kwargs,
     range_iterator,
@@ -1379,11 +1379,9 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
             output: list[VariableTracker] = [
                 LazyVariableTracker.create(
-                    getattr(value, name),
-                    source=AttrSource(self.source, name),
-                    tx=self.tx,
+                    item, source=TupleStorageItemSource(self.source, i), tx=self.tx
                 )
-                for name in namedtuple_fields(type(value))
+                for i, item in enumerate(tuple.__iter__(value))
             ]
 
             result = UserDefinedTupleVariable.get_vt_cls(type(value))(
@@ -2870,6 +2868,10 @@ class VariableBuilder:
                 maxlen=ConstantVariable.create(value.maxlen),
                 source=self.source,
             )
+        elif type(value) is tuple:
+            result = TupleVariable(output, original_tuple=value, source=self.source)
+        elif type(value) is torch.Size:
+            result = SizeVariable(output, original_tuple=value, source=self.source)
         else:
             # type: ignore[arg-type]
             result = BaseListVariable.cls_for_instance(value)(
@@ -2938,9 +2940,11 @@ class VariableBuilder:
         ]
         self.install_guards(GuardBuilder.TYPE_MATCH)
         if isinstance(value, slice):
-            return SliceVariable(items, self.tx, source=self.source)
+            return SliceVariable(
+                items, self.tx, original_value=value, source=self.source
+            )
         else:
-            return RangeVariable(items, source=self.source)
+            return RangeVariable(items, original_value=value, source=self.source)
 
     def mark_static_input(self, value: torch.Tensor, guard: bool) -> None:
         from ..decorators import mark_static_address
@@ -5890,8 +5894,7 @@ class SourcelessBuilder:
             )
         elif is_namedtuple(value):
             output = [
-                SourcelessBuilder.create(tx, getattr(value, name))
-                for name in namedtuple_fields(type(value))
+                SourcelessBuilder.create(tx, item) for item in tuple.__iter__(value)
             ]
             return UserDefinedTupleVariable.get_vt_cls(type(value))(
                 value, items=output, mutation_type=ValueMutationNew()

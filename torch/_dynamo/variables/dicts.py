@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
 
 import torch
-from torch._guards import Guard, TracingContext
+from torch._guards import Guard, Source, TracingContext
 from torch.utils._pytree import MappingKey
 
 from .. import graph_break_hints, polyfills, variables
@@ -50,8 +50,11 @@ from ..exc import (
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
+    ConstantSource,
     ConstDictKeySource,
     DictGetItemSource,
+    GenericAttrSource,
+    GlobalSource,
     is_constant_source,
     is_from_local_source,
     TypeDictSource,
@@ -64,8 +67,11 @@ from ..utils import (
     dict_items,
     dict_keys,
     dict_values,
+    frozendict_proxy_memo,
+    get_fake_value,
     istype,
     lazily_unpack,
+    set_example_value,
     tracked_repr,
     unpack_iterable,
 )
@@ -1479,6 +1485,41 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     # gives move_to_end/popitem(last=) below their real backing storage.
     items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
 
+    def tp_getattro_impl(self, tx: "InstructionTranslatorBase", name: str):
+        # A skipped graph call can trace its callee separately. Treating instance
+        # state as absent there would silently select getattr's default.
+        if self.source and (
+            name == "keys" or mro_lookup(self.python_type(), name) is NO_SUCH_SUBOBJ
+        ):
+            if isinstance(self.source, ConstantSource):
+                namespace = vars(tx.output.global_scope[self.source.source_name])
+                if name in namespace:
+                    return VariableTracker.build(tx, namespace[name])
+                return super().tp_getattro_impl(tx, name)
+            attrs = AttrSource(self.source, "__dict__")
+            namespace = tx.output.resolve_source_value(attrs)
+            if name == "keys":
+                if name in namespace:
+                    return VariableTracker.build(
+                        tx, namespace[name], DictGetItemSource(attrs, name)
+                    )
+                install_guard(
+                    attrs.make_guard(
+                        functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
+                    )
+                )
+                return super().tp_getattro_impl(tx, name)
+            if namespace:
+                unimplemented(
+                    gb_type="OrderedDict instance attribute lookup",
+                    context=name,
+                    explanation="Dynamo cannot model this lookup on an OrderedDict with instance attributes.",
+                    hints=["Read the attribute outside the compiled function."],
+                    skip_frame=True,
+                )
+            install_guard(attrs.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        return super().tp_getattro_impl(tx, name)
+
     def install_dict_order_guard(
         self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
     ) -> None:
@@ -1495,21 +1536,6 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 self.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH),
                 recompile_hint=recompile_hint,
             )
-
-    def tp_getattro_impl(self, tx: "InstructionTranslatorBase", name: str):
-        if name == "keys" and self.source and not is_constant_source(self.source):
-            attrs = AttrSource(self.source, "__dict__")
-            namespace = tx.output.resolve_source_value(attrs)
-            if name in namespace:
-                return VariableTracker.build(
-                    tx, namespace[name], DictGetItemSource(attrs, name)
-                )
-            install_guard(
-                attrs.make_guard(
-                    functools.partial(GuardBuilder.DICT_NOT_CONTAINS, key=name)
-                )
-            )
-        return super().tp_getattro_impl(tx, name)
 
     # OrderedDict-exclusive C methods, declared like CPython's odict tp_methods.
     # move_to_end is odict-only; popitem honors last= (vs dict's LIFO popitem).
@@ -1766,6 +1792,29 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         raise NotImplementedError
 
 
+def _rebuild_namedtuple(
+    cls: type[tuple[Any, ...]], items: list[Any], state: dict[str, Any] | None = None
+) -> tuple[Any, ...]:
+    # Reconstruct the tuple storage without replaying a user constructor.
+    result = tuple.__new__(cls, items)
+    if state is not None:
+        object.__setattr__(result, "__dict__", state)
+    return result
+
+
+def _rebuild_ordered_dict(
+    order: tuple[int, ...],
+    state: dict[str, Any] | None,
+    items: tuple[tuple[Any, Any], ...],
+) -> collections.OrderedDict[Any, Any]:
+    mapping = collections.OrderedDict(items)
+    if state is not None:
+        mapping.__dict__ = state
+    for position in order:
+        mapping.move_to_end(items[position][0])
+    return mapping
+
+
 class FrozenDictVariable(VariableTracker):
     # `frozendict` is not a `dict`; keep it separate from mutable dict fast paths.
     if torch._has_frozendict:
@@ -1896,6 +1945,261 @@ class FrozenDictVariable(VariableTracker):
 
     def as_python_constant(self) -> Any:
         return self.python_type()(self.storage.as_python_constant())
+
+    def as_proxy(self) -> Any:
+        if type(self) is not FrozenDictVariable:
+            return super().as_proxy()
+        memo = frozendict_proxy_memo.get()
+        if memo is None:
+            memo = {}
+            frozendict_proxy_memo.set(memo)
+        if memo is not False:
+            return self.proxy_container(self, memo)
+        memo = {}
+        proxy = self.proxy_container(self, memo)
+        self.guard_proxy_inputs(memo)
+        return proxy
+
+    @staticmethod
+    def guard_proxy_inputs(
+        memo: dict[int, tuple[VariableTracker, Source | None, torch.fx.Proxy | None]],
+    ) -> None:
+        # Distinct argument slots in separate calls may share an input.
+        check = functools.partial(GuardBuilder.DISTINCT_INPUT, group=object())
+        for _, source, _ in memo.values():
+            if source and not is_constant_source(source):
+                install_guard(source.make_guard(check))
+
+    @staticmethod
+    def unsupported_proxy_mapping() -> NoReturn:
+        unimplemented(
+            gb_type="Nested dictionary subclass in frozendict graph argument",
+            context="frozendict proxy reconstruction",
+            explanation="Rebuilding this mapping from its items would discard subclass state or replay key callbacks.",
+            hints=["Call the function with this mapping outside the compiled region."],
+            skip_frame=True,
+        )
+
+    @staticmethod
+    def proxy_container(
+        var: VariableTracker,
+        memo: dict[int, tuple[VariableTracker, Source | None, torch.fx.Proxy | None]],
+        existing: Any = NO_SUCH_SUBOBJ,
+        *,
+        sibling: bool = False,
+    ) -> Any:
+        from ..symbolic_convert import InstructionTranslator
+
+        source = var.source
+        var = var.realize() if existing is NO_SUCH_SUBOBJ else var.unwrap()
+        if not istype(
+            var,
+            (
+                FrozenDictVariable,
+                ConstDictVariable,
+                OrderedDictVariable,
+                variables.DefaultDictVariable,
+                variables.SliceVariable,
+                variables.RangeVariable,
+                variables.ListVariable,
+                variables.TupleVariable,
+                variables.NamedTupleVariable,
+                variables.StructSequenceVariable,
+                variables.SizeVariable,
+            ),
+        ) and not (
+            type(var) is variables.UserDefinedDefaultDictVariable
+            and var.python_type() is collections.defaultdict
+        ):
+            if isinstance(var, ConstDictVariable):
+                FrozenDictVariable.unsupported_proxy_mapping()
+            return var.as_proxy() if existing is NO_SUCH_SUBOBJ else existing
+
+        state_source = None
+        if isinstance(var, variables.NamedTupleVariable) and type.__dict__[
+            "__dictoffset__"
+        ].__get__(var.tuple_cls):
+            if (
+                (existing is not NO_SUCH_SUBOBJ or sibling)
+                and source
+                and not is_constant_source(source)
+                and isinstance(
+                    mro_lookup(var.tuple_cls, "__dict__"), types.GetSetDescriptorType
+                )
+                and not InstructionTranslator.current_tx().output.side_effects.has_pending_mutation(
+                    var
+                )
+            ):
+                state_source = GenericAttrSource(source, "__dict__")
+            else:
+                unimplemented(
+                    gb_type="Namedtuple with instance storage in frozendict graph argument",
+                    context=var.python_type_name(),
+                    explanation="Rebuilding this namedtuple from its fields would discard its instance dictionary.",
+                    hints=[
+                        "Pass a namedtuple without an instance dictionary or call the function eagerly."
+                    ],
+                    skip_frame=True,
+                )
+
+        # Separate trackers can wrap the same immutable input at different sources.
+        token: object = var
+        if isinstance(var, variables.TupleVariable):
+            if isinstance(var, variables.UserDefinedTupleVariable):
+                if not isinstance(var.mutation_type, ValueMutationNew):
+                    token = var.value
+            elif var.original_tuple is not None:
+                token = var.original_tuple
+        elif isinstance(var, (variables.RangeVariable, variables.SliceVariable)):
+            if var.original_value is not None:
+                token = var.original_value
+        if (
+            token is not var
+            and (type(token) is not tuple or token)
+            and (not source or is_constant_source(source))
+        ):
+            tx = InstructionTranslator.current_tx()
+            source = GlobalSource(tx.output.install_global_by_id("frozen_arg", token))
+        key_id = id(token)
+        if key_id in memo:
+            _, owner_source, proxy = memo[key_id]
+            if proxy is None:
+                unimplemented(
+                    gb_type="Cyclic frozendict graph argument",
+                    context="frozendict proxy reconstruction",
+                    explanation="FX cannot represent a container that contains itself in an argument.",
+                    hints=[
+                        "Call the function with this cyclic argument outside the compiled region."
+                    ],
+                    skip_frame=True,
+                )
+            if (
+                source
+                and owner_source
+                and source != owner_source
+                and not is_constant_source(source)
+                and not is_constant_source(owner_source)
+            ):
+                check = functools.partial(
+                    GuardBuilder.DUPLICATE_INPUT, source_b=owner_source
+                )
+                install_guard(source.make_guard(check))
+            return proxy
+
+        convert = FrozenDictVariable.proxy_container
+        if sibling:
+            convert = functools.partial(convert, sibling=True)
+        if existing is not NO_SUCH_SUBOBJ and not isinstance(
+            var,
+            (
+                OrderedDictVariable,
+                variables.DefaultDictVariable,
+                variables.NamedTupleVariable,
+                variables.StructSequenceVariable,
+                variables.SizeVariable,
+                variables.SliceVariable,
+                variables.RangeVariable,
+            ),
+        ):
+            # Keep unrelated arguments inline and reuse their already converted leaves.
+            if isinstance(var, ConstDictVariable):
+                var.install_dict_order_guard(InstructionTranslator.current_tx())
+                return {
+                    convert(key.vt, memo, k): convert(value, memo, v)
+                    for (key, value), (k, v) in zip(var.items.items(), existing.items())
+                }
+            if isinstance(var, (variables.ListVariable, variables.TupleVariable)):
+                return type(existing)(
+                    convert(item, memo, p) for item, p in zip(var.items, existing)
+                )
+            return existing
+
+        # FX inlines container literals at each use. A constructor node has an identity
+        # shared by all its users, including during fake execution.
+        memo[key_id] = (var, source, None)
+        tx = InstructionTranslator.current_tx()
+        target: Callable[..., Any] = var.python_type()
+        args: tuple[Any, ...]
+        if isinstance(var, (variables.SliceVariable, variables.RangeVariable)):
+            items = (
+                var.tensor_items if isinstance(var, variables.SliceVariable) else None
+            )
+            args = tuple(convert(item, memo) for item in items or var.items)
+        elif isinstance(var, (variables.ListVariable, variables.TupleVariable)):
+            items = [convert(item, memo) for item in var.items]
+            if isinstance(var, variables.NamedTupleVariable):
+                cls = tx.output.register_static_attr_and_return_proxy(
+                    "namedtuple_cls", var.tuple_cls
+                )
+                target, args = _rebuild_namedtuple, (cls, items)
+                if state_source is not None:
+                    state = VariableTracker.build(
+                        tx, tx.output.resolve_source_value(state_source), state_source
+                    )
+                    args = (*args, convert(state, memo))
+            else:
+                args = (items,)
+        elif isinstance(var, (ConstDictVariable, FrozenDictVariable)):
+            if isinstance(var, FrozenDictVariable):
+                var.check_reconstruction()
+            else:
+                var.install_dict_order_guard(tx)
+            extra: tuple[Any, ...] = ()
+            pairs = var.items.items()
+            if isinstance(var, (OrderedDictVariable, variables.DefaultDictVariable)):
+                if not all(
+                    isinstance(key.vt.realize(), ConstantVariable)
+                    for key in dict.__iter__(var.items)
+                ):
+                    FrozenDictVariable.unsupported_proxy_mapping()
+                if isinstance(var, OrderedDictVariable):
+                    attrs_proxy = None
+                    if isinstance(var.source, ConstantSource):
+                        namespace = vars(tx.output.global_scope[var.source.source_name])
+                        if namespace:
+                            attrs_proxy = convert(
+                                VariableTracker.build(tx, namespace), memo
+                            )
+                    elif var.source and not is_constant_source(var.source):
+                        attrs = AttrSource(var.source, "__dict__")
+                        if tx.output.resolve_source_value(attrs):
+                            FrozenDictVariable.unsupported_proxy_mapping()
+                        install_guard(attrs.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+                    pairs = dict.items(var.items)
+                    positions = {
+                        id(key): i for i, key in enumerate(dict.__iter__(var.items))
+                    }
+                    order = tuple(positions[id(key)] for key in var.items)
+                    if attrs_proxy is not None or any(
+                        i != pos for i, pos in enumerate(order)
+                    ):
+                        target = _rebuild_ordered_dict
+                        extra = (order, attrs_proxy)
+                else:
+                    factory = var.default_factory
+                    if factory.is_constant_none():
+                        extra = (None,)
+                    elif isinstance(factory, variables.TypeVariable):
+                        extra = (
+                            tx.output.register_static_attr_and_return_proxy(
+                                "default_factory", factory.as_python_constant()
+                            ),
+                        )
+                    else:
+                        FrozenDictVariable.unsupported_proxy_mapping()
+            args = (
+                *extra,
+                tuple(
+                    (convert(key.vt, memo), convert(value, memo))
+                    for key, value in pairs
+                ),
+            )
+        else:
+            raise AssertionError(f"Unexpected frozendict proxy container: {type(var)}")
+        proxy = tx.output.create_proxy("call_function", target, args, {})
+        set_example_value(proxy.node, get_fake_value(proxy.node, tx))
+        memo[key_id] = (var, source, proxy)
+        return proxy
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"

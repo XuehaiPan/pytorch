@@ -4151,10 +4151,7 @@ class TupleBuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         if name == "__new__" and len(args) == 2 and not kwargs:
             if isinstance(args[0], TupleBuiltinVariable):
-                init_args = unpack_iterable(tx, args[1])
-                return variables.TupleVariable(
-                    init_args, mutation_type=ValueMutationNew()
-                )
+                return self.tp_new_impl(tx, args, kwargs)
             return tx.output.side_effects.track_new_user_defined_object(
                 self, args[0], args[1:], tx=tx
             )

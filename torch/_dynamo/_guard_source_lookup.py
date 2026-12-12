@@ -27,6 +27,7 @@ from .source import (
     LocalSource,
     NonSerializableSetGetItemSource,
     TupleIteratorGetItemSource,
+    TupleStorageItemSource,
 )
 
 
@@ -100,7 +101,9 @@ def _raise_if_unavailable_guard_source(
             unavailable = isinstance(error, (LookupError, TypeError)) and (
                 base_value is None or _has_builtin_getitem(base_value)
             )
-    elif isinstance(source, (ConstDictKeySource, ListGetItemSource)):
+    elif isinstance(
+        source, (ConstDictKeySource, ListGetItemSource, TupleStorageItemSource)
+    ):
         unavailable = isinstance(error, (LookupError, TypeError))
     elif isinstance(source, NonSerializableSetGetItemSource):
         unavailable = isinstance(error, (LookupError, TypeError)) and (

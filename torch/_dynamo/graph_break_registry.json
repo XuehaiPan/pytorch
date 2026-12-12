@@ -4419,6 +4419,46 @@
       ]
     }
   ],
+  "GB5731": [
+    {
+      "Gb_type": "Nested dictionary subclass in frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "Rebuilding this mapping from its items would discard subclass state or replay key callbacks.",
+      "Hints": [
+        "Call the function with this mapping outside the compiled region."
+      ]
+    }
+  ],
+  "GB2098": [
+    {
+      "Gb_type": "Namedtuple with instance storage in frozendict graph argument",
+      "Context": "var.python_type_name()",
+      "Explanation": "Rebuilding this namedtuple from its fields would discard its instance dictionary.",
+      "Hints": [
+        "Pass a namedtuple without an instance dictionary or call the function eagerly."
+      ]
+    }
+  ],
+  "GB9091": [
+    {
+      "Gb_type": "OrderedDict instance attribute lookup",
+      "Context": "name",
+      "Explanation": "Dynamo cannot model this lookup on an OrderedDict with instance attributes.",
+      "Hints": [
+        "Read the attribute outside the compiled function."
+      ]
+    }
+  ],
+  "GB9206": [
+    {
+      "Gb_type": "Cyclic frozendict graph argument",
+      "Context": "frozendict proxy reconstruction",
+      "Explanation": "FX cannot represent a container that contains itself in an argument.",
+      "Hints": [
+        "Call the function with this cyclic argument outside the compiled region."
+      ]
+    }
+  ],
   "GB0227": [
     {
       "Gb_type": "Attempted to use torch.nn.Parameter constructor with tensor subclass",

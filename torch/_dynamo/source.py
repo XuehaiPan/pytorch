@@ -1333,6 +1333,28 @@ class ConstantSource(Source):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class TupleStorageItemSource(ChainedSource):
+    """Read tuple storage even when a namedtuple subclass overrides its accessors."""
+
+    index: int
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "tuple_getitem")
+        )
+        codegen(self.base)
+        codegen.append_output(codegen.create_load_const(self.index))
+        codegen.extend_output(create_call_function(2, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"tuple.__getitem__({{0}}, {self.index})"
+
+    def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
+        return self._name_template.format(self.base.reconstruct_pycode(codegen))
+
+
+@dataclass_with_cached_hash(frozen=True)
 class FrozenDictItemsSource(ChainedSource):
     @property
     def _name_template(self) -> str:

@@ -214,7 +214,10 @@ class BaseListVariable(VariableTracker):
                 raise_observed_exception(
                     ValueError, tx, args=["slice step cannot be zero"]
                 )
-            # Slicing a list/tuple gives a new local, not sourced from self.
+            size = len(self.items)
+            if pytuple_checkexact(self) and index.indices(size) == (0, size, 1):
+                return self
+            # Other slices give a new local, not sourced from self.
             mutation_type = ValueMutationNew() if self.mutation_type else None
             return self._new_list(self.items[index], mutation_type=mutation_type)
         else:
@@ -788,7 +791,16 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     _cpython_type = range
     _index_not_found_msg = "sequence.index(x): x not in sequence"
 
-    def __init__(self, items: list[VariableTracker], **kwargs: Any) -> None:
+    _nonvar_fields = {"original_value", *BaseListVariable._nonvar_fields}
+
+    def __init__(
+        self,
+        items: list[VariableTracker],
+        *,
+        original_value: range | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.original_value = original_value
         items_to_map = items
         start = variables.ConstantVariable.create(0)
         stop = None
@@ -2000,6 +2012,22 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 class TupleVariable(BaseListVariable):  # noqa: RVT001
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
+    _nonvar_fields = {"original_tuple", *BaseListVariable._nonvar_fields}
+
+    def __init__(
+        self,
+        items: list[VariableTracker],
+        *,
+        original_tuple: tuple[Any, ...] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.original_tuple = original_tuple
+        super().__init__(items, **kwargs)
+
+    def clone(self, **kwargs: Any) -> VariableTracker:
+        if "items" in kwargs:
+            kwargs["original_tuple"] = None
+        return super().clone(**kwargs)
 
     def tp_richcompare_impl(
         self,
@@ -2051,6 +2079,8 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         if cls is tuple or cls.__init__ is tuple.__init__:
             no_keywords(tx, "tuple", kwargs)
         if cls is tuple:
+            if len(args) == 2 and pytuple_checkexact(args[1]):
+                return args[1]
             init_args = unpack_iterable(tx, args[1]) if len(args) == 2 else []
             return TupleVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
@@ -2082,6 +2112,12 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
+        if (
+            pytuple_checkexact(self)
+            and isinstance(other, TupleVariable)
+            and not other.items
+        ):
+            return self
         return TupleVariable(
             self.items + unpack_iterable(tx, other), mutation_type=ValueMutationNew()
         )
@@ -3398,12 +3434,18 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
     # PySlice_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/sliceobject.c#L689
     _cpython_type = slice
 
+    _nonvar_fields = {"original_value", *VariableTracker._nonvar_fields}
+
     def __init__(
         self,
         items: list[VariableTracker],
         tx: Optional["InstructionTranslatorBase"] = None,
+        *,
+        original_value: slice | None = None,
+        tensor_items: tuple[VariableTracker, ...] | None = None,
         **kwargs: Any,
     ) -> None:
+        self.original_value = original_value
         items_to_map = items
         start, stop, step = [variables.ConstantVariable.create(None)] * 3
 
@@ -3418,27 +3460,19 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
 
         # Convert TensorVariable to SymIntVariable by calling .item()
         # This decomposes a[:t] to u=t.item(); a[:u] at the dynamo level
-        if start.is_tensor():
+        self.items: tuple[VariableTracker, ...] = (start, stop, step)
+        self.tensor_items = tensor_items
+        if start.is_tensor() or stop.is_tensor() or step.is_tensor():
             if tx is None:
                 raise AssertionError(
                     "tx is required when slice indices are TensorVariables"
                 )
-            start = start.call_method(tx, "item", [], {})
-        if stop.is_tensor():
-            if tx is None:
-                raise AssertionError(
-                    "tx is required when slice indices are TensorVariables"
-                )
-            stop = stop.call_method(tx, "item", [], {})
-        if step.is_tensor():
-            if tx is None:
-                raise AssertionError(
-                    "tx is required when slice indices are TensorVariables"
-                )
-            step = step.call_method(tx, "item", [], {})
-
-        self.items = (start, stop, step)
-
+            # A slice passed as an object still exposes the original tensor members.
+            self.tensor_items = self.items
+            self.items = tuple(
+                item.call_method(tx, "item", [], {}) if item.is_tensor() else item
+                for item in self.items
+            )
         super().__init__(**kwargs)
 
     def debug_repr(self) -> str:

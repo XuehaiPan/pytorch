@@ -2,9 +2,10 @@
 
 import builtins
 import gc
+import io
 import operator
 import unittest
-from collections import Counter, OrderedDict
+from collections import Counter, defaultdict, namedtuple, OrderedDict
 
 import torch
 import torch._dynamo.test_case
@@ -30,6 +31,9 @@ parametrize_pytree_module = parametrize(
     "pytree",
     [subtest(module, name=name) for name, module in pytree_modules.items()],
 )
+
+
+_Point = namedtuple("_Point", ["x", "y"])
 
 
 class _ChangingHashKey:
@@ -847,6 +851,449 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             torch._dynamo.exc.Unsupported, "Unsupported dictionary view owner"
         ):
             strict(x, view)
+
+    def _allow_in_graph(self, fn):
+        torch.compiler.allow_in_graph(fn)
+        self.addCleanup(torch._dynamo.trace_rules._allowed_callable_ids.remove, id(fn))
+        return fn
+
+    @parametrize("backend", ["eager", "aot_eager", "export"])
+    @parametrize("construct", [False, True])
+    def test_allowed_function_argument(self, backend, construct):
+        @self._allow_in_graph
+        def consume(mapping):
+            if type(mapping) is not builtins.frozendict:
+                raise AssertionError("expected frozendict")
+            if type(mapping["nested"]) is not builtins.frozendict:
+                raise AssertionError("expected nested frozendict")
+            return mapping["x"] + mapping["nested"]["y"]
+
+        def fn(x, mapping):
+            if construct:
+                mapping = builtins.frozendict(x=x, nested=builtins.frozendict(y=x * 2))
+            return consume(mapping)
+
+        class Module(torch.nn.Module):
+            def forward(self, x, mapping):
+                return fn(x, mapping)
+
+        inputs = [
+            (x, builtins.frozendict(x=x + 1, nested=builtins.frozendict(y=x * 2)))
+            for x in (torch.ones(2), torch.full((2,), 3.0))
+        ]
+        if backend == "export":
+            exported = torch.export.export(Module(), inputs[0], strict=True)
+            buffer = io.BytesIO()
+            torch.export.save(exported, buffer)
+            buffer.seek(0)
+            compiled = torch.export.load(buffer).module()
+        else:
+            compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        for args in inputs:
+            self.assertEqual(compiled(*args), fn(*args))
+
+    def test_constant_ordered_state_in_graph(self):
+        @torch.compiler.assume_constant_result
+        def make():
+            d = OrderedDict(a=1)
+            d.tag = 7
+            return d
+
+        @self._allow_in_graph
+        def read(mapping):
+            return mapping["x"] + getattr(mapping["d"], "tag", 0)
+
+        def fn(x):
+            return read(builtins.frozendict(x=x, d=make()))
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_namedtuple_state_alias(self):
+        class Point(_Point):
+            pass
+
+        @self._allow_in_graph
+        def read(mapping, direct, point):
+            return mapping["x"] + (direct is point.tag)
+
+        def fn(x, direct, point):
+            return read(builtins.frozendict(x=x), direct, point)
+
+        x = torch.ones(1)
+        point = Point(1, 2)
+        point.tag = [x]
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for direct in (point.tag, [x], point.tag):
+            self.assertEqual(compiled(x, direct, point), fn(x, direct, point))
+
+    @parametrize(
+        "alias",
+        [
+            lambda t: t[:],
+            lambda t: t + (),
+            lambda t: tuple.__new__(tuple, t),
+            lambda t: tuple(v for v in t),
+        ],
+    )
+    def test_allowed_function_tuple_identity(self, alias):
+        @self._allow_in_graph
+        def consume(m):
+            return m["a"][0] + (m["a"] is m["b"])
+
+        def fn(t):
+            return consume(builtins.frozendict(a=t, b=alias(t)))
+
+        t = (torch.ones(1),)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(t), fn(t))
+
+    @parametrize("named", [False, True])
+    def test_allowed_function_mapped_tuples(self, named):
+        @self._allow_in_graph
+        def consume(m):
+            return m["b"][0] - m["a"][0], m["b"] is m["same"]
+
+        def fn(pair):
+            a = python_pytree.tree_map(lambda x: x + 1, pair)
+            b = python_pytree.tree_map(lambda x: x + 3, pair)
+            return consume(builtins.frozendict(a=a, b=b, same=b))
+
+        pair = (torch.ones(1), torch.zeros(1))
+        if named:
+            pair = _Point(*pair)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(pair), fn(pair)
+        )
+
+    @parametrize("outer", [dict, list, tuple])
+    def test_allowed_function_outer_alias(self, outer):
+        @self._allow_in_graph
+        def consume(x, direct, left, *, right):
+            return (
+                x
+                + (left is right)
+                + 2 * (direct is left[1])
+                + 4 * (left[0] is right[0])
+            )
+
+        def fn(x, direct, left, right):
+            return consume(x, direct, left, right=right)
+
+        x, direct = torch.ones(1), []
+        frozen = builtins.frozendict(value=x)
+
+        def envelope():
+            return {0: frozen, 1: direct} if outer is dict else outer((frozen, direct))
+
+        left = envelope()
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for shared in (True, False, True):
+            right = left if shared else envelope()
+            args = (x, direct, left, right)
+            self.assertEqual(compiled(*args), fn(*args))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_allowed_function_slice_and_sibling_aliases(self):
+        @self._allow_in_graph
+        def consume(x, left, right, *, first, second):
+            return (
+                x
+                + (left is right)
+                + 2 * (left[0] is first.stop)
+                + 4 * (first is second)
+                + 8 * (first.start is second.start)
+                + 16 * (first.step is x)
+            )
+
+        def fn(x, left, right, first, second):
+            return consume(x, left, right, first=first, second=second)
+
+        x, shared = torch.ones(1), []
+        frozen = builtins.frozendict(value=x)
+        left, first = [shared], slice(frozen, shared, x)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for lists, slices in [
+            (False, False),
+            (True, False),
+            (True, True),
+            (False, False),
+        ]:
+            right = left if lists else [shared]
+            second = first if slices else slice(frozen, shared, x)
+            args = (x, left, right, first, second)
+            self.assertEqual(compiled(*args), fn(*args))
+        self.assertEqual(counter.frame_count, 3)
+
+    def test_allowed_function_aliases_across_calls(self):
+        @self._allow_in_graph
+        def consume(m):
+            return m["a"][0] + (m["a"] is m["b"])
+
+        def fn(a, b, c):
+            return consume(builtins.frozendict(a=a, b=b)) + consume(
+                builtins.frozendict(a=b, b=c)
+            )
+
+        a, b = (torch.ones(1),), (torch.ones(1),)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for args in ((a, b, a), (a, b, b), (a, a, b)):
+            self.assertEqual(compiled(*args), fn(*args))
+
+    def test_allowed_function_argument_identity(self):
+        @self._allow_in_graph
+        def consume(x, left, *, nested):
+            return x + (left is nested["right"])
+
+        def fn(x, left, right):
+            return consume(x, left, nested=builtins.frozendict(right=right))
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for shared in (False, True, False, True):
+            left = builtins.frozendict(a=1)
+            right = left if shared else builtins.frozendict(a=1)
+            self.assertEqual(compiled(x, left, right), fn(x, left, right))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("child_type", [list, dict, tuple, range, slice])
+    def test_allowed_function_shared_value(self, child_type):
+        @self._allow_in_graph
+        def consume(x, direct, left, *, right, tail):
+            return (
+                x
+                + (left["a"] is left["b"])
+                + 2 * (left["a"] is right["a"])
+                + 4 * (left["a"] is direct)
+                + 8 * (left["a"] is tail)
+            )
+
+        def fn(x, direct, left, right):
+            return consume(x, direct, left, right=right, tail=direct)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for shared in (False, True, False, True):
+            values = {0: x} if child_type is dict else [x]
+            if child_type in (range, slice):
+                values = 3
+            first = child_type(values)
+            other = first if shared else child_type(values)
+            left = builtins.frozendict(a=first, b=other)
+            right = builtins.frozendict(a=other)
+            self.assertEqual(compiled(x, other, left, right), fn(x, other, left, right))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize(
+        "child_type",
+        [
+            subtest(_Point, name="namedtuple"),
+            subtest(torch.Size, name="size"),
+            subtest(torch.return_types.max, name="structseq"),
+        ],
+    )
+    def test_allowed_function_typed_tuple_alias(self, child_type):
+        @self._allow_in_graph
+        def consume(x, direct, mapping):
+            left, right = mapping["left"], mapping["right"]
+            return (
+                x + (left is right),
+                x + (direct is right),
+                x + (type(left) is child_type),
+            )
+
+        def fn(x, direct, mapping):
+            return consume(x, direct, mapping)
+
+        def make_child():
+            if child_type is torch.return_types.max:
+                return child_type((x, x))
+            return _Point(2, 3) if child_type is _Point else torch.Size((2, 3))
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for shared in (False, True, False, True):
+            left = make_child()
+            right = left if shared else make_child()
+            mapping = builtins.frozendict(left=left, right=right)
+            self.assertEqual(compiled(x, right, mapping), fn(x, right, mapping))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_allowed_function_namedtuple_field_override(self):
+        class Point(_Point):
+            __slots__ = ()
+
+            @property
+            def x(self):
+                return tuple.__getitem__(self, 0) + 5
+
+            def __getitem__(self, index):
+                return tuple.__getitem__(self, index) + 20
+
+        @self._allow_in_graph
+        def read(x, mapping):
+            p = mapping["point"]
+            return x + tuple.__getitem__(p, 0), x + p.x, x + p[0]
+
+        def fn(x, mapping):
+            return read(x, mapping)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for value in (2, 4):
+            mapping = builtins.frozendict(point=Point(x + value, 3))
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("spoof_layout", [False, True])
+    def test_allowed_function_stateful_namedtuple(self, spoof_layout):
+        class Meta(type):
+            @property
+            def __dictoffset__(cls):
+                return 0
+
+        class PointWithState(_Point, metaclass=Meta if spoof_layout else type):
+            pass
+
+        @self._allow_in_graph
+        def consume(x, mapping):
+            return x + getattr(mapping["child"], "offset", 0)
+
+        def fn(x, mapping):
+            return consume(x, mapping)
+
+        point = PointWithState(2, 3)
+        point.offset = 7
+        x, mapping = torch.ones(1), builtins.frozendict(child=point)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Namedtuple with instance storage"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    @parametrize("shared", [False, True])
+    def test_allowed_function_independent_stateful_tuple(self, shared):
+        class PointWithState(_Point):
+            pass
+
+        @self._allow_in_graph
+        def read(mapping, point):
+            return (
+                mapping["v"][0] + getattr(point, "tag", 0) + (mapping["v"] is point.x)
+            )
+
+        def fn(x, point):
+            return read(builtins.frozendict(v=point.x if shared else [x]), point)
+
+        x = torch.ones(1)
+        point = PointWithState([x], 3)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for tag in (7, 9):
+            point.tag = tag
+            self.assertEqual(compiled(x, point), fn(x, point))
+
+    def test_allowed_function_nested_dict_order(self):
+        @self._allow_in_graph
+        def consume(x, mapping):
+            return x + (next(iter(mapping["child"])) == "a")
+
+        def fn(x, mapping):
+            return consume(x, mapping)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for keys in ("ab", "ba", "ab"):
+            mapping = builtins.frozendict(child=dict.fromkeys(keys, x))
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("child_type", [OrderedDict, defaultdict])
+    @parametrize("outer", [False, True])
+    def test_allowed_function_nested_dict_subclass(self, child_type, outer):
+        @self._allow_in_graph
+        def consume(x, mapping):
+            child = mapping if outer else mapping["child"]
+            if outer and type(child["a"]) is not builtins.frozendict:
+                raise AssertionError("expected nested frozendict")
+            if type(child) is OrderedDict:
+                return (
+                    x
+                    + getattr(child, "offset", 2)
+                    + (tuple(child) == tuple(dict.keys(child)))
+                )
+            if type(child) is defaultdict:
+                return x + (child.default_factory is list)
+            return x
+
+        def make_child(x):
+            if outer:
+                x = builtins.frozendict(value=x)
+            if child_type is OrderedDict:
+                return OrderedDict(a=x, b=x)
+            return defaultdict(list, a=x)
+
+        def fn(x, mapping=None):
+            if mapping is None:
+                mapping = builtins.frozendict(child=make_child(x))
+            return consume(x, mapping)
+
+        x = torch.ones(1)
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        if not outer:
+            self.assertEqual(strict(x), fn(x))
+        child = make_child(x)
+        mapping = child if outer else builtins.frozendict(child=child)
+        self.assertEqual(strict(x, mapping), fn(x, mapping))
+        if child_type is OrderedDict:
+            child.move_to_end("a")
+            self.assertEqual(strict(x, mapping), fn(x, mapping))
+            child.offset = 5
+        else:
+            child.default_factory = int
+            self.assertEqual(strict(x, mapping), fn(x, mapping))
+            child.default_factory = lambda: None
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Nested dictionary subclass"
+        ):
+            strict(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    def test_allowed_function_cyclic_value(self):
+        @self._allow_in_graph
+        def consume(x, mapping):
+            return x + (mapping is mapping["link"][0])
+
+        def fn(x, mapping):
+            return consume(x, mapping)
+
+        link = []
+        mapping = builtins.frozendict(link=link)
+        link.append(mapping)
+        x = torch.ones(1)
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "Cyclic frozendict"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+
+    def test_allowed_function_argument_mutable_value(self):
+        @self._allow_in_graph
+        def consume(mapping):
+            return mapping["items"][-1]
+
+        def fn(x):
+            items = [x]
+            mapping = builtins.frozendict(items=items)
+            first = consume(mapping)
+            items.append(x + 1)
+            return first + consume(mapping)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
 
 if __name__ == "__main__":

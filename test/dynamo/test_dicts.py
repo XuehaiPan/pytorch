@@ -85,10 +85,25 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x + 1,
         )
 
+    def test_constant_ordered_lookup(self):
+        @torch.compiler.assume_constant_result
+        def make():
+            d = OrderedDict(a=1)
+            d.extra = 4
+            return d
+
+        def fn(x):
+            d = make()
+            return x + getattr(d, "missing", 3) + d.extra
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     @parametrize("kind", [dict, OrderedDict])
     def test_hook_items_iterator_type(self, kind):
         def fn(x, module):
-            return x + 1, type(iter(module._forward_hooks.items()))
+            hooks = module._forward_hooks
+            return x + getattr(hooks, "missing", 3), type(iter(hooks.items()))
 
         module = torch.nn.Identity()
         module._forward_hooks = kind({1: None})

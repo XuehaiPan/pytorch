@@ -208,6 +208,7 @@ from .source import (
     SubclassAttrListSource,
     TorchFunctionModeStackSource,
     TupleIteratorGetItemSource,
+    TupleStorageItemSource,
     TypeDictSource,
     TypeMROSource,
     TypeSource,
@@ -937,7 +938,7 @@ class GuardBuilder(GuardBuilderBase):
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
-        self.distinct_inputs: dict[str, None] = {}
+        self.distinct_inputs: dict[object, dict[str, None]] = {}
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
         )
@@ -1476,10 +1477,15 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        elif istype(source, ListGetItemSource):
+        elif istype(source, (ListGetItemSource, TupleStorageItemSource)):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
-            out = base_guard_manager.list_getitem_manager(
+            create_manager = (
+                base_guard_manager.tuple_getitem_manager
+                if isinstance(source, TupleStorageItemSource)
+                else base_guard_manager.list_getitem_manager
+            )
+            out = create_manager(
                 key=source.index,
                 source=source_name,
                 example_value=example_value,
@@ -3071,11 +3077,11 @@ class GuardBuilder(GuardBuilderBase):
     # single source → value check.
     # TODO(voz): Deduplicate w/ AOTAutograd dupe input guards
     @skip_guard_check_spec
-    def DISTINCT_INPUT(self, guard: Guard) -> None:
+    def DISTINCT_INPUT(self, guard: Guard, *, group: object = None) -> None:
         # A canonical input tracker represents one identity. Duplicate inputs
         # already share a tracker and have a separate DUPLICATE_INPUT guard.
         if not is_from_skip_guard_source(guard.originating_source):
-            self.distinct_inputs[self.arg_ref(guard)] = None
+            self.distinct_inputs.setdefault(group, {})[self.arg_ref(guard)] = None
 
     @skip_guard_check_spec
     def DUPLICATE_INPUT(self, guard: Guard, source_b: Source) -> None:
@@ -5775,9 +5781,11 @@ class CheckFunctionManager:
         # This repeats the access in Python—adding a bit of work—but the
         # overhead is outweighed by the gains from enabling recursive-dict guard
         # optimization.
-        if len(builder.distinct_inputs) > 1:
-            refs = ", ".join(f"id({name})" for name in builder.distinct_inputs)
-            code = f"len({{{refs}}}) == {len(builder.distinct_inputs)}"
+        for distinct in builder.distinct_inputs.values():
+            if len(distinct) < 2:
+                continue
+            refs = ", ".join(f"id({name})" for name in distinct)
+            code = f"len({{{refs}}}) == {len(distinct)}"
             builder.object_aliasing_guard_codes.append((code, code))
         if builder.object_aliasing_guard_codes:
             aliasing_code_parts, aliasing_verbose_code_parts = map(
