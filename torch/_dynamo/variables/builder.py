@@ -2628,8 +2628,15 @@ class VariableBuilder:
                 dict_source = MappingProxyMappingSource(self.source)
                 owner = gc.get_referents(value)[0]
                 dict_vt = VariableBuilder(self.tx, dict_source)(owner)
+                if isinstance(dict_vt, FrozenDictVariable):
+                    return DictKeysVariable(dict_vt, source=self.source)
                 if not isinstance(dict_vt, ConstDictVariable):
-                    raise AssertionError(f"Expected a dict, got {dict_vt}")
+                    unimplemented(
+                        gb_type="Unsupported dictionary view owner",
+                        context=dict_vt.python_type_name(),
+                        explanation="Dynamo cannot model a keys view of this mapping subclass.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
                 # Same key guards as ConstDictVariable.dict_keys installs.
                 install_guard(dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
                 self.tx.output.guard_on_key_order.add(dict_source)

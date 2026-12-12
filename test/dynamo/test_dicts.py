@@ -85,6 +85,49 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x + 1,
         )
 
+    @parametrize("kind", [dict, OrderedDict])
+    def test_hook_items_iterator_type(self, kind):
+        def fn(x, module):
+            return x + 1, type(iter(module._forward_hooks.items()))
+
+        module = torch.nn.Identity()
+        module._forward_hooks = kind({1: None})
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, module), fn(x, module)
+        )
+
+    @parametrize("items", [dict.items, OrderedDict.items])
+    def test_ordered_item_view(self, items):
+        def fn(x, d):
+            view = items(d)
+            return (
+                x + 1,
+                type(view),
+                repr(view),
+                type(reversed(view)),
+                tuple(reversed(view)),
+            )
+
+        x, d = torch.ones(1), OrderedDict(a=1, b=2)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for key in ("a", "b"):
+            d.move_to_end(key)
+            self.assertEqual(compiled(x, d), fn(x, d))
+
+    @parametrize("mutate", [OrderedDict.clear, lambda d: d.move_to_end("a")])
+    def test_ordered_item_view_invalidated(self, mutate):
+        def fn(x):
+            d = OrderedDict(a=1, b=2)
+            it = reversed(d.items())
+            mutate(d)
+            return x + 1, it
+
+        _, it = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+        with self.assertRaisesRegex(RuntimeError, "OrderedDict mutated"):
+            next(it)
+        self.assertIsNone(next(it, None))
+
     def test_container_method_descriptor_equality(self):
         def fn(x, d, bound):
             return x + (d.items == dict.items.__get__(d)), d.items != bound

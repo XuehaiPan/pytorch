@@ -473,6 +473,16 @@
       ]
     }
   ],
+  "GB9234": [
+    {
+      "Gb_type": "Unsupported dictionary view owner",
+      "Context": "dict_vt.python_type_name()",
+      "Explanation": "Dynamo cannot model a keys view of this mapping subclass.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0029": [
     {
       "Gb_type": "Compilation of intermediate hooks requires compiled autograd",

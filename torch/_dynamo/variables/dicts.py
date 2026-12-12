@@ -838,7 +838,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "does not make dictionary order dynamic."
             ),
         )
-        return DictItemsVariable.create(self)
+        return DictItemsVariable.create(
+            self, storage_order=isinstance(self, OrderedDictVariable)
+        )
 
     def dict_keys(
         self,
@@ -1622,8 +1624,18 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         return variables.TupleVariable([k.vt, v])
 
+    def ordered_items(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        self.install_dict_order_guard(tx)
+        return DictItemsVariable.create(self)
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/odictobject.c#L1378-L1403
     tp_methods = {
+        "items": Method(ordered_items),
         "__reduce_ex__": Method(reduce_ex),
         "move_to_end": Method(move_to_end),
         "popitem": Method(popitem),
@@ -1915,9 +1927,7 @@ class FrozenDictVariable(VariableTracker):
     sq_contains_impl = ConstDictVariable.sq_contains_impl
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.member_guards:
-            install_guard(*self.member_guards)
-        return self.storage.tp_iter_impl(tx)
+        return DictKeysVariable.create(self).tp_iter_impl(tx)
 
     def tp_init_impl(
         self,
@@ -1926,6 +1936,38 @@ class FrozenDictVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         return ConstantVariable.create(None)
+
+    def frozen_keys(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return DictKeysVariable.create(self)
+
+    def frozen_values(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return DictValuesVariable.create(self)
+
+    def frozen_items(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return DictItemsVariable.create(self)
+
+    def frozen_reversed(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return DictKeysVariable.create(self).dict_view_reversed(tx, args, kwargs)
 
     def frozen_deferred_operator(
         self: VariableTracker,
@@ -1944,10 +1986,10 @@ class FrozenDictVariable(VariableTracker):
         "copy": Method(frozen_deferred_operator),
         "fromkeys": Method(frozen_deferred_operator),
         "get": Method(ConstDictVariable.dict_get),
-        "keys": Method(frozen_deferred_operator),
-        "values": Method(frozen_deferred_operator),
-        "items": Method(frozen_deferred_operator),
-        "__reversed__": Method(frozen_deferred_operator),
+        "keys": Method(frozen_keys),
+        "values": Method(frozen_values),
+        "items": Method(frozen_items),
+        "__reversed__": Method(frozen_reversed),
     }
 
     tp_repr_impl = frozen_deferred_operator
@@ -2132,18 +2174,22 @@ class BaseDictViewVariable(VariableTracker):
 
     kv: str | None = None
 
-    def __init__(self, dv_dict: ConstDictVariable, **kwargs: Any) -> None:
+    def __init__(
+        self, dv_dict: ConstDictVariable | FrozenDictVariable, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         if self.kv not in ("keys", "values", "items"):
             raise AssertionError(
                 f"Expected kv to be 'keys', 'values', or 'items', got {self.kv!r}"
             )
-        if not isinstance(dv_dict, ConstDictVariable):
-            raise AssertionError(f"Expected ConstDictVariable, got {type(dv_dict)}")
+        if not isinstance(dv_dict, (ConstDictVariable, FrozenDictVariable)):
+            raise AssertionError(f"Expected dictionary tracker, got {type(dv_dict)}")
         self.dv_dict = dv_dict
 
     @classmethod
-    def create(cls, dv_dict: ConstDictVariable) -> "BaseDictViewVariable":
+    def create(
+        cls, dv_dict: ConstDictVariable | FrozenDictVariable
+    ) -> "BaseDictViewVariable":
         return cls(dv_dict)
 
     @property
@@ -2202,6 +2248,13 @@ class BaseDictViewVariable(VariableTracker):
     ) -> VariableTracker:
         # dict_keys/values/items __reversed__: reverse insertion order.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
+        if isinstance(self.dv_dict, FrozenDictVariable) or (
+            isinstance(self, DictItemsVariable)
+            and isinstance(self.dv_dict, OrderedDictVariable)
+        ):
+            from .iter import ReconstructibleDictIterator
+
+            return ReconstructibleDictIterator.from_view(self, reverse=True)
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return variables.ListIteratorVariable(
@@ -2316,8 +2369,10 @@ class DictKeysVariable(BaseDictViewVariable):
         return dict_keys
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictKeysIterator
+        from .iter import DictKeysIterator, ReconstructibleDictIterator
 
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            return ReconstructibleDictIterator.from_view(self)
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return DictKeysIterator.create(self.dv_dict.items)
@@ -2384,8 +2439,10 @@ class DictValuesVariable(BaseDictViewVariable):
         return dict_values
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictValuesIterator
+        from .iter import DictValuesIterator, ReconstructibleDictIterator
 
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            return ReconstructibleDictIterator.from_view(self)
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return DictValuesIterator.create(self.dv_dict.items)
@@ -2407,6 +2464,34 @@ class DictItemsVariable(BaseDictViewVariable):
 
     kv = "items"
 
+    storage_order: bool = False
+
+    @classmethod
+    def create(
+        cls,
+        dv_dict: ConstDictVariable | FrozenDictVariable,
+        *,
+        storage_order: bool = False,
+    ) -> "DictItemsVariable":
+        view = cls(dv_dict)
+        view.storage_order = storage_order
+        return view
+
+    @property
+    def view_items(self) -> Any:
+        if self.storage_order:
+            return dict.items(self.dv_dict.items)
+        return super().view_items
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        if self.storage_order:
+            codegen.load_import_from("builtins", "dict")
+            codegen.load_method("items")
+            codegen(self.dv_dict)
+            codegen.call_method(1)
+        else:
+            super().reconstruct(codegen)
+
     is_hashable = _dictview_set_is_hashable
     tp_hash_impl = _dictview_set_hash_impl
     nb_or_impl = _dictviews_or
@@ -2427,6 +2512,8 @@ class DictItemsVariable(BaseDictViewVariable):
         return [variables.TupleVariable([k.vt, v]) for k, v in self.view_items]
 
     def python_type(self) -> type:
+        if isinstance(self.dv_dict, OrderedDictVariable):
+            return type(self.view_items)
         return dict_items
 
     def debug_repr(self) -> str:
@@ -2457,7 +2544,8 @@ class DictItemsVariable(BaseDictViewVariable):
         )
         stored = self.dv_dict.items.get(key_ht)
         present = stored is not None and type(stored) is not variables.DeletedVariable
-        self.dv_dict.install_dict_contains_guard(tx, key_ht, key_present=present)
+        if isinstance(self.dv_dict, ConstDictVariable):
+            self.dv_dict.install_dict_contains_guard(tx, key_ht, key_present=present)
         if not present:
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
@@ -2487,10 +2575,16 @@ class DictItemsVariable(BaseDictViewVariable):
         )
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .iter import DictItemsIterator
+        from .iter import DictItemsIterator, ReconstructibleDictIterator
 
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            return ReconstructibleDictIterator.from_view(self)
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
+        if not self.storage_order and isinstance(self.dv_dict, OrderedDictVariable):
+            from .iter import OrderedDictItemsIterator
+
+            return OrderedDictItemsIterator.create(self.dv_dict.items)
         return DictItemsIterator.create(self.dv_dict.items)
 
     tp_methods = {

@@ -4689,6 +4689,9 @@ class GuardsStatePickler(FunctionPicklerBase):
                 return type(self)._unpickle_count_iter, (item, step)
 
         elif isinstance(obj, torch._dynamo.utils.dict_keys):
+            owner = gc.get_referents(obj)[0]
+            if torch._has_frozendict and issubclass(type(owner), torch._frozendict):
+                return torch._frozendict.keys, (owner,)
             return type(self)._unpickle_dict_keys, (list(obj),)
 
         elif isinstance(

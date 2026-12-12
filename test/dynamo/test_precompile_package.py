@@ -299,6 +299,46 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertTrue(loaded.guard_check(x, left, right))
         self.assertFalse(loaded.guard_check(x, left, left))
 
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    def test_frozen_nested_input_key_package_roundtrip(self):
+        def fn(x, mapping):
+            return x + next(iter(mapping))[0][0]
+
+        x = torch.ones(1)
+        key = ((1, 2),)
+        other = (*key,)
+        self.assertIsNot(key, other)
+        compiled = _aot_compile(fn, x, builtins.frozendict([(key, None)]))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        for entry in (compiled, loaded):
+            mapping = builtins.frozendict([(other, None)])
+            self.assertTrue(entry.guard_check(x, mapping))
+            self.assertEqual(entry(x, mapping), fn(x, mapping))
+            changed = builtins.frozendict([(((2, 1),), None)])
+            self.assertFalse(entry.guard_check(x, changed))
+
+    @skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    def test_frozen_keys_view_package_roundtrip(self):
+        def fn(x, view, owner):
+            first = next(iter(view))
+            return x + owner[first], view.mapping[first] is owner[first]
+
+        x = torch.ones(2)
+        owner = builtins.frozendict({1: x + 2, 3: x + 4})
+        view = owner.keys()
+        compiled = _aot_compile(fn, x, view, owner)
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        for entry in (compiled, loaded):
+            self.assertTrue(entry.guard_check(x, view, owner))
+            self.assertEqual(entry(x, view, owner), fn(x, view, owner))
+            reordered = builtins.frozendict(reversed(owner.items()))
+            self.assertFalse(entry.guard_check(x, reordered.keys(), reordered))
+            self.assertFalse(entry.guard_check(x, dict(owner).keys(), owner))
+            other = builtins.frozendict({1: x.clone(), 3: owner[3]})
+            self.assertFalse(entry.guard_check(x, view, other))
+
     @parametrize("caching_precompile", (False, True))
     @parametrize("descriptor_kind", ("method", "classmethod"))
     def test_raw_descriptor_guard_survives_serialization(

@@ -18,6 +18,7 @@ import inspect
 import itertools
 import operator
 import sys
+from collections.abc import Iterator, Reversible
 from typing import Any, TYPE_CHECKING
 
 from .. import config, graph_break_hints, polyfills, variables
@@ -956,7 +957,12 @@ class DictViewIterator(IteratorVariable):
                 raise AssertionError(
                     f"Expected view_type 'items', got {self.view_type!r}"
                 )
-            self._iter = iter(items.items())  # type: ignore[bad-assignment]
+            pairs = (
+                dict.items(items)
+                if isinstance(self, DictItemsIterator) and isinstance(items, dict)
+                else items.items()
+            )
+            self._iter = iter(pairs)  # type: ignore[bad-assignment]
 
     @classmethod
     def create(
@@ -1009,6 +1015,70 @@ class DictViewIterator(IteratorVariable):
             return type(iter({}.values()))
         else:  # items
             return type(iter({}.items()))
+
+
+def _rebuild_dict_view_iterator(
+    view: Reversible[Any], reverse: bool, position: int | None
+) -> Iterator[Any]:
+    if position is None:
+        # Reproduce the native one-shot mutation error without touching the user's mapping.
+        owner = collections.OrderedDict.fromkeys([None])
+        invalid = reversed(owner.items())
+        owner.clear()
+        return invalid
+    iterator = reversed(view) if reverse else iter(view)
+    for _ in range(position):
+        next(iterator, None)
+    return iterator
+
+
+class ReconstructibleDictIterator(DictViewIterator):
+    @classmethod
+    def from_view(
+        cls, view: "variables.BaseDictViewVariable", *, reverse: bool = False
+    ) -> "ReconstructibleDictIterator":
+        return cls(view, reverse=reverse)
+
+    def __init__(
+        self, view: "variables.BaseDictViewVariable", *, reverse: bool = False
+    ) -> None:
+        if view.kv is None:
+            raise AssertionError("expected a dictionary view")
+        self.view_type = view.kv
+        super().__init__(view.dv_dict.items)
+        self.view = view
+        self.reverse = reverse
+        self.position = 0
+        if reverse:
+            self._iter = reversed(view.view_items)
+
+    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # Include exhausted next() calls, which release the iterator's owner.
+        self.position += 1
+        return super().tp_iternext_impl(tx)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(__name__, "_rebuild_dict_view_iterator")
+        )
+        codegen(self.view)
+        codegen.append_output(codegen.create_load_const(self.reverse))
+        position: int | None = self.position
+        if (
+            type(self._iter) is _ORDERED_DICT_ITERATOR_TYPE
+            and not self.view.dv_dict.source
+        ):
+            # A local owner is reconstructed in its final state. The native
+            # reducer checks the original iterator without advancing it.
+            try:
+                self._iter.__reduce__()
+            except RuntimeError:
+                position = None
+        codegen.append_output(codegen.create_load_const(position))
+        codegen.call_function(3, False)
+
+    def python_type(self) -> type:
+        return type(self._iter)
 
 
 class DictIterator(DictViewIterator):

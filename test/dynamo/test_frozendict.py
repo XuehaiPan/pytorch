@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import builtins
+import gc
 import operator
 import unittest
 from collections import Counter, OrderedDict
@@ -13,6 +14,21 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    runWithoutCompiledAutograd,
+    subtest,
+)
+
+
+pytree_modules = {"python": python_pytree}
+if python_pytree._cxx_pytree_dynamo_traceable:
+    import torch.utils._cxx_pytree as cxx_pytree
+
+    pytree_modules["cxx"] = cxx_pytree
+    pytree_modules["native_optree"] = cxx_pytree.optree
+
+parametrize_pytree_module = parametrize(
+    "pytree",
+    [subtest(module, name=name) for name, module in pytree_modules.items()],
 )
 
 
@@ -325,6 +341,26 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 compiled(torch.ones(1), a, other), fn(torch.ones(1), a, other)
             )
 
+    def test_frozen_hook_registry_storage_order(self):
+        def fn(x, module):
+            hooks = module._forward_hooks
+            storage = builtins.frozendict(dict.items(hooks))
+            linked = builtins.frozendict(iter(hooks.items()))
+            return x + len(linked), tuple(storage), tuple(linked), dict.items(hooks)
+
+        x = torch.ones(1)
+        module = torch.nn.Identity()
+        hooks = OrderedDict(((2, None), (9, None)))
+        module._forward_hooks = hooks
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for key in (2, 9, 2):
+            hooks.move_to_end(key)
+            result = compiled(x, module)
+            self.assertEqual(result[:3], fn(x, module)[:3])
+            self.assertEqual(result[1], (2, 9))
+            self.assertIs(type(result[3]), type({}.items()))
+            self.assertEqual(list(result[3]), list(dict.items(hooks)))
+
     def test_constructor_identity(self):
         def fn(x):
             mapping = builtins.frozendict(a=x)
@@ -611,14 +647,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
     def test_graph_break_reconstruction(self):
         def fn(x):
             mapping = builtins.frozendict(a=x + 1)
+            view = mapping.values()
             torch._dynamo.graph_break()
-            return mapping, mapping["a"] * 2
+            return mapping, view, next(iter(view)) * 2
 
         x = torch.randn(3)
         counter = CompileCounter()
-        mapping, value = torch.compile(fn, backend=counter)(x)
+        mapping, view, value = torch.compile(fn, backend=counter)(x)
         self.assertEqual(counter.frame_count, 2)
         self.assertIs(type(mapping), builtins.frozendict)
+        self.assertIs(next(iter(view)), mapping["a"])
         self.assertEqual(value, (x + 1) * 2)
 
     def test_shared_tuple_input_key(self):
@@ -654,6 +692,161 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(result, x + 1)
             self.assertIs(stored, current)
         self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("construct", [False, True])
+    def test_reads_and_reconstruction(self, construct):
+        def fn(x, mapping):
+            if construct:
+                mapping = builtins.frozendict(mapping, c=x + 1)
+            result = builtins.frozendict((k, v * 2) for k, v in mapping.items())
+            return (
+                result,
+                list(mapping),
+                list(reversed(mapping)),
+                mapping.get("missing", x),
+                "a" in mapping,
+            )
+
+        x = torch.randn(3)
+        mapping = builtins.frozendict(a=x, b=x + 2)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(result, fn(x, mapping))
+        self.assertIs(type(result[0]), builtins.frozendict)
+
+    def test_views_and_aliases(self):
+        def fn(x):
+            values = [x]
+            mapping = builtins.frozendict(a=values)
+            values.append(x + 1)
+            return (
+                mapping,
+                mapping.keys(),
+                mapping.values(),
+                mapping.items(),
+                mapping.keys().mapping,
+            )
+
+        x = torch.randn(3)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        mapping, keys, values, items, proxy = compiled(x)
+        self.assertEqual(mapping["a"], [x, x + 1])
+        self.assertEqual(list(keys), ["a"])
+        self.assertIs(next(iter(values)), mapping["a"])
+        self.assertIs(next(iter(items))[1], mapping["a"])
+        self.assertIs(proxy["a"], mapping["a"])
+        with self.assertRaisesRegex(TypeError, "does not support item assignment"):
+            proxy["a"] = x
+
+    @parametrize_pytree_module
+    def test_pytree_roundtrip(self, pytree):
+        def fn(x):
+            tree = builtins.frozendict(b=[x + 1], a=x * 2)
+            kwargs = {"namespace": "torch"} if pytree.__name__ == "optree" else {}
+            leaves, spec = pytree.tree_flatten(tree, **kwargs)
+            leaves = [v.sin() for v in leaves]
+            if pytree.__name__ == "optree":
+                return pytree.tree_unflatten(spec, leaves)
+            return pytree.tree_unflatten(leaves, spec)
+
+        x = torch.randn(3)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(type(result), builtins.frozendict)
+        self.assertEqual(result, fn(x))
+        self.assertEqual(list(result), ["b", "a"])
+
+    @torch._dynamo.config.patch(trace_autograd_ops=True)
+    @parametrize("construct, backward", [(False, False), (True, False), (True, True)])
+    def test_autograd(self, construct, backward):
+        def fn(x, y, inputs):
+            if construct:
+                inputs = builtins.frozendict(y=y, x=x)
+            output = x * x if backward else x * x + 3 * y
+            grad = torch.autograd.grad(output.sum(), inputs, allow_unused=backward)
+            if backward:
+                (x * x + 3 * y).sum().backward(inputs=inputs)
+            return grad
+
+        x = torch.randn(3, requires_grad=True)
+        y = torch.randn(3, requires_grad=True)
+        inputs = builtins.frozendict(y=y, x=x)
+        if not backward:
+            expected = fn(x, y, inputs)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, y, inputs)
+        self.assertIs(type(result), dict)
+        self.assertEqual(list(result), ["y", "x"])
+        self.assertEqual(result["x"], 2 * x)
+        if backward:
+            self.assertIsNone(result["y"])
+            self.assertEqual(x.grad, 2 * x)
+            self.assertEqual(y.grad, torch.full_like(y, 3))
+        else:
+            self.assertEqual(result, expected)
+            self.assertEqual(result["y"], torch.full_like(y, 3))
+
+    @torch._dynamo.config.patch(trace_autograd_ops=True)
+    @runWithoutCompiledAutograd("Test external GradientEdge validation")
+    def test_empty_and_invalid_autograd_inputs(self):
+        x = torch.randn(3, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "cannot be empty"):
+            torch.autograd.grad(x.sum(), builtins.frozendict())
+        edge = torch.autograd.graph.get_gradient_edge(x)
+        self.assertEqual(
+            torch.autograd.grad((x * x).sum(), builtins.frozendict(x=edge))["x"],
+            2 * x,
+        )
+
+        def fn(x, inputs):
+            return torch.autograd.grad((x * x).sum(), inputs)
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "external GradientEdge"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(
+                x, builtins.frozendict(x=edge)
+            )
+
+    @parametrize("view", [None, "keys", "values", "items"])
+    @parametrize("iterate", [iter, reversed])
+    def test_iterator_type_owner_and_position(self, view, iterate):
+        mapping = builtins.frozendict(a=1, b=2, c=3)
+        source = mapping if view is None else getattr(mapping, view)()
+        iterator_type = type(iterate(source))
+
+        def fn(x, mapping):
+            source = mapping if view is None else getattr(mapping, view)()
+            fresh, advanced = iterate(source), iterate(source)
+            next(advanced)
+            y = x + 1 if isinstance(advanced, iterator_type) else x - 1
+            return y, fresh, advanced
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        expected, *eager_iters = fn(x, mapping)
+        result, *compiled_iters = compiled(x, mapping)
+        self.assertEqual(result, expected)
+        for actual, eager in zip(compiled_iters, eager_iters):
+            self.assertIs(type(actual), type(eager))
+            self.assertTrue(any(owner is mapping for owner in gc.get_referents(actual)))
+            self.assertEqual(list(actual), list(eager))
+
+    def test_input_keys_view_owners(self):
+        class Mapping(builtins.frozendict):
+            pass
+
+        def fn(x, view):
+            return x + len(view), bool(view), not view, tuple(view)
+
+        x, view = torch.ones(1), Mapping(a=2).keys()
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        for keys in ((), ("a",), ("a", "b"), ("b", "a"), ("c", "d")):
+            exact = builtins.frozendict.fromkeys(keys).keys()
+            self.assertEqual(strict(x, exact), fn(x, exact))
+        self.assertEqual(torch.compile(fn, backend="eager")(x, view), fn(x, view))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Unsupported dictionary view owner"
+        ):
+            strict(x, view)
 
 
 if __name__ == "__main__":
